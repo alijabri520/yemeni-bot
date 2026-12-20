@@ -178,10 +178,8 @@ CREATE TABLE IF NOT EXISTS connections (
 """
 
 
-STICKER_PACK_LIMIT = 120
-STICKER_TOTAL_LIMIT = 300
-STICKER_LIMIT = STICKER_TOTAL_LIMIT  # للتوافق مع الرسائل القديمة
 STICKERS_PER_PAGE = 25
+PROMPT_STICKER_SAMPLE = 80  # كم ملصق نشوفه للنموذج (للأداء)، مو سقف حفظ
 
 STICKER_CATEGORIES = {"private": "خاص", "groups": "مجموعات"}
 DEFAULT_STICKER_CATEGORY = "private"
@@ -321,16 +319,6 @@ class Store:
                 ).fetchone()
             if exists:
                 return None
-            if set_name:
-                pack_count = self._conn.execute(
-                    "SELECT COUNT(*) FROM stickers WHERE set_name = ? COLLATE NOCASE",
-                    (set_name,),
-                ).fetchone()[0]
-                if int(pack_count) >= STICKER_PACK_LIMIT:
-                    return -2
-            total = self._conn.execute("SELECT COUNT(*) FROM stickers").fetchone()[0]
-            if int(total) >= STICKER_TOTAL_LIMIT:
-                return -1
             cur = self._conn.execute(
                 "INSERT INTO stickers(file_id, unique_file_id, emoji, added_by, ts, set_name, category) "
                 "VALUES(?, ?, ?, ?, ?, ?, ?)",
@@ -348,7 +336,48 @@ class Store:
         self._notify()
         return new_id
 
-    def list_stickers(self, limit: Optional[int] = None, category: Optional[str] = None) -> list:
+    def add_stickers_bulk(self, items: list) -> tuple:
+        """إدخال دفعة ملصقات بسرعة. يرجع (مضاف، مكرر)."""
+        added = 0
+        duplicate = 0
+        now = int(time.time())
+        with self._lock, self._conn:
+            for file_id, unique_id, emoji, added_by, set_name, category in items:
+                if unique_id:
+                    exists = self._conn.execute(
+                        "SELECT 1 FROM stickers WHERE unique_file_id = ?", (unique_id,)
+                    ).fetchone()
+                else:
+                    exists = self._conn.execute(
+                        "SELECT 1 FROM stickers WHERE file_id = ?", (file_id,)
+                    ).fetchone()
+                if exists:
+                    duplicate += 1
+                    continue
+                self._conn.execute(
+                    "INSERT INTO stickers(file_id, unique_file_id, emoji, added_by, ts, "
+                    "set_name, category) VALUES(?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        file_id,
+                        unique_id,
+                        emoji,
+                        added_by,
+                        now,
+                        set_name or "",
+                        category if category in STICKER_CATEGORIES else DEFAULT_STICKER_CATEGORY,
+                    ),
+                )
+                added += 1
+        if added:
+            self._notify()
+        return added, duplicate
+
+    def list_stickers(
+        self,
+        limit: Optional[int] = None,
+        category: Optional[str] = None,
+        offset: int = 0,
+    ) -> list:
         sql = (
             "SELECT id, file_id, unique_file_id, emoji, set_name, category, "
             "COALESCE(favorite, 0) FROM stickers"
@@ -359,10 +388,31 @@ class Store:
             params.append(category)
         sql += " ORDER BY id"
         if limit:
-            sql += " LIMIT ?"
-            params.append(limit)
+            sql += " LIMIT ? OFFSET ?"
+            params.extend([limit, max(0, offset)])
         with self._lock:
             return self._conn.execute(sql, tuple(params)).fetchall()
+
+    def random_stickers(self, category: str, count: int, favorites_only: bool = False) -> list:
+        sql = (
+            "SELECT id, file_id, unique_file_id, emoji, set_name, category, "
+            "COALESCE(favorite, 0) FROM stickers "
+            "WHERE COALESCE(category, 'private') = ?"
+        )
+        if favorites_only:
+            sql += " AND COALESCE(favorite, 0) = 1"
+        sql += " ORDER BY RANDOM() LIMIT ?"
+        with self._lock:
+            return self._conn.execute(sql, (category, int(count))).fetchall()
+
+    def sticker_sample(self, category: str, limit: int = PROMPT_STICKER_SAMPLE) -> list:
+        """عينة للموديل: المفضلة أولًا ثم عشوائي — عشان الأداء مع الأعداد الكبيرة."""
+        favorites = self.random_stickers(category, limit, favorites_only=True)
+        if len(favorites) >= limit:
+            return favorites[:limit]
+        rest = self.random_stickers(category, limit - len(favorites))
+        seen = {row[0] for row in favorites}
+        return favorites + [row for row in rest if row[0] not in seen]
 
     def count_pack(self, set_name: str) -> int:
         with self._lock:
@@ -667,7 +717,7 @@ def sticker_status_text(store: Store) -> str:
             "https://t.me/addstickers/NAME"
         )
     return (
-        f"عندك {total}/{STICKER_TOTAL_LIMIT} ملصق: "
+        f"عندك {total} ملصق: "
         f"خاص {store.count_stickers('private')} · مجموعات {store.count_stickers('groups')} · "
         f"مميزة {store.count_favorites()}.\n"
         "/stickers يعرض القائمة، و/addpack يضيف حزمة، و⭐ في اللوحة يعلّم المفضل."
@@ -787,6 +837,20 @@ def build_turns(history: list, incoming: str, media_note: str = "") -> str:
     lines.append(f"رسالة جديدة من {ROLE_CUSTOMER}: {body}")
     if media_note:
         lines.append(f"مرفق مع الرسالة: {media_note}")
+    lines.append("")
+    lines.append(
+        "لو الرسالة فيها كلام جريء أو منحرف أو مزاح ثقيل: لا تتجاهلها ولا تعظ ولا ترفض."
+    )
+    lines.append(
+        "رد بذكاء وخفة بلهجة يمنية قصيرة (سطر أو سطرين)، وغيّر الموضوع بسؤال أو تعليق ظريف."
+    )
+    lines.append(
+        "نوّع أسلوبك: مرة مزح، مرة سؤال، مرة رد ذكي محترم. لا تكرر نفس العبارة في كل رد."
+    )
+    lines.append(
+        "ممنوع: محاضرات، «عيب عليك» في كل رد، «لا أستطيع»، «ما يصح»، أو رد بارد. "
+        "ولا تكتب أي كلام جنسي صريح."
+    )
     lines.append("")
     lines.append("اكتب الرد المناسب فقط.")
     return "\n".join(lines)
@@ -1094,7 +1158,7 @@ def stickers_text(store: Store, page: int = 0) -> str:
     pages = max(1, (total + PANEL_PER_PAGE - 1) // PANEL_PER_PAGE)
     page = max(0, min(page, pages - 1))
     return (
-        f"🧩 ملصقاتك ({total}/{STICKER_TOTAL_LIMIT}) — صفحة {page + 1} من {pages}\n"
+        f"🧩 ملصقاتك ({total}) — صفحة {page + 1} من {pages}\n"
         f"خاص: {store.count_stickers('private')} · مجموعات: {store.count_stickers('groups')}"
         f" · مميزة: {store.count_favorites()}\n\n"
         "زر الملصق يعرضه، 🗑 يحذفه، و⭐ يعلّمه كمفضل (البوت يفضّله بالرد)."
@@ -1408,55 +1472,40 @@ async def import_pack(
     if not stickers:
         return f"الحزمة {getattr(pack, 'name', name)} ما فيها ملصقات."
 
-    added = 0
-    duplicate = 0
-    hit_pack = False
-    hit_total = False
     kinds = {"ثابت": 0, "متحرك": 0, "فيديو": 0}
     for sticker in stickers:
-        result = store.add_sticker(
+        kinds[sticker_kind(sticker)] += 1
+    pack_set_name = getattr(pack, "name", name)
+    rows = [
+        (
             sticker.file_id,
             getattr(sticker, "file_unique_id", None),
             getattr(sticker, "emoji", "") or "",
             added_by,
-            getattr(sticker, "set_name", "") or getattr(pack, "name", ""),
+            getattr(sticker, "set_name", "") or pack_set_name,
             category,
         )
-        if result is None:
-            duplicate += 1
-            continue
-        if result == -1:
-            hit_total = True
-            break
-        if result == -2:
-            hit_pack = True
-            break
-        added += 1
-        kinds[sticker_kind(sticker)] += 1
+        for sticker in stickers
+    ]
+    added = 0
+    duplicate = 0
+    for start in range(0, len(rows), 200):  # دفعات عشان ما نعلّق القاعدة
+        batch_added, batch_dup = store.add_stickers_bulk(rows[start:start + 200])
+        added += batch_added
+        duplicate += batch_dup
 
     pack_name = getattr(pack, "name", name)
     lines = [f"حزمة {pack_name} ({category_label(category)}): انضاف {added} ملصق."]
+
     if duplicate:
-        lines.append(f"كان محفوظ من قبل: {duplicate}.")
-    if hit_pack or hit_total:
-        remaining = max(len(stickers) - added - duplicate, 0)
-        if hit_pack:
-            lines.append(
-                f"الحزمة وصلت حدها ({STICKER_PACK_LIMIT} ملصق للحزمة) فوقفنا، "
-                f"وباقي {remaining} في الحزمة."
-            )
-        else:
-            lines.append(
-                f"وصلنا الحد الإجمالي ({STICKER_TOTAL_LIMIT} ملصق) فوقفنا، "
-                f"وباقي {remaining} في الحزمة."
-            )
+        lines.append(f"ومكرر ما انحسب: {duplicate}.")
     kinds_text = "، ".join(f"{k} {v}" for k, v in kinds.items() if v)
     if kinds_text:
         lines.append("الأنواع: " + kinds_text + ".")
     lines.append(
-        f"المجموع الحالي: {store.count_stickers()}/{STICKER_TOTAL_LIMIT} "
+        f"المجموع الحالي: {store.count_stickers()} ملصق "
         f"(خاص {store.count_stickers('private')} · مجموعات {store.count_stickers('groups')}). "
-        f"الحزمة فيها {store.count_pack(pack_name)}/{STICKER_PACK_LIMIT}."
+        f"الحزمة فيها {store.count_pack(pack_name)}."
     )
     return "\n".join(lines)
 
@@ -1472,13 +1521,7 @@ def save_sticker(store: Store, sticker, added_by: str) -> str:
     )
     if new_id is None:
         return "هذا الملصق محفوظ من قبل."
-    if new_id == -1:
-        return f"المجموع وصل الحد ({STICKER_TOTAL_LIMIT}). احذف بـ /delsticker ثم أضفه."
-    if new_id == -2:
-        return (
-            f"هذي الحزمة وصلت حدها ({STICKER_PACK_LIMIT} ملصق). "
-            "احذف منها بـ /delsticker pack NAME ثم أضف."
-        )
+
     return f"حفظته. رقمه {store.count_stickers()}. (/stickers يعرض القائمة)"
 
 
@@ -1588,15 +1631,14 @@ async def handle_owner_commands(
         return True
 
     if word == "/stickers":
-        rows = store.list_stickers()
-        if not rows:
+        total = store.count_stickers()
+        if not total:
             await send_reply(
                 context,
                 message,
                 "ما في ملصقات محفوظة. /addsticker لملصق واحد، أو /addpack لحزمة كاملة.",
             )
             return True
-        total = store.count_stickers()
         pages = max(1, (total + STICKERS_PER_PAGE - 1) // STICKERS_PER_PAGE)
         try:
             page = int(argument) if argument.strip().isdigit() else 1
@@ -1604,8 +1646,8 @@ async def handle_owner_commands(
             page = 1
         page = max(1, min(page, pages))
         start = (page - 1) * STICKERS_PER_PAGE
-        chunk = rows[start:start + STICKERS_PER_PAGE]
-        lines = [f"ملصقاتك ({total}/{STICKER_TOTAL_LIMIT}) — صفحة {page}/{pages}"]
+        chunk = store.list_stickers(limit=STICKERS_PER_PAGE, offset=start)
+        lines = [f"ملصقاتك ({total}) — صفحة {page}/{pages}"]
         if page == 1:
             for cat in ("private", "groups"):
                 packs = [
@@ -1839,7 +1881,7 @@ async def maybe_reply(update: Update, context: ContextTypes.DEFAULT_TYPE, messag
         return
 
     stickers = (
-        store.list_stickers(category=sticker_category)
+        store.sticker_sample(sticker_category, PROMPT_STICKER_SAMPLE)
         if store.count_stickers(sticker_category)
         else []
     )
@@ -2069,7 +2111,7 @@ ADD_PACK_HINT = (
     "https://t.me/addstickers/NAME\n\n"
     "الافتراضي إنها تنضاف لتصنيف «خاص».\n"
     "لتصنيف «مجموعات» اكتب: مجموعات https://t.me/addstickers/NAME\n\n"
-    f"الحد {STICKER_PACK_LIMIT} ملصق للحزمة، و{STICKER_TOTAL_LIMIT} إجمالي، والمكرر ما ينحسب."
+    "بلا حد أقصى للملصقات، والمكرر ما ينحسب."
 )
 
 
@@ -2173,7 +2215,7 @@ async def on_panel_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) 
                 f"➕ حزمة جديدة — تصنيف {category_label(category)}\n\n"
                 "أرسل رابط الحزمة أو اسمها الحين (خلال ٥ دقايق):\n"
                 "https://t.me/addstickers/NAME\n\n"
-                f"الحد {STICKER_PACK_LIMIT} ملصق للحزمة، و{STICKER_TOTAL_LIMIT} إجمالي."
+                "بلا حد أقصى للملصقات."
             ),
         }
         if connection_id:

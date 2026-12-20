@@ -1188,9 +1188,10 @@ def panel_keyboard() -> InlineKeyboardMarkup:
             InlineKeyboardButton("▶️ تشغيل الردود", callback_data="panel:away"),
             InlineKeyboardButton("⏸ إيقاف الردود", callback_data="panel:back"),
         ],
+        [InlineKeyboardButton("📊 الحالة", callback_data="panel:status")],
         [
-            InlineKeyboardButton("📊 الحالة", callback_data="panel:status"),
-            InlineKeyboardButton("🧩 الملصقات", callback_data="panel:stickers"),
+            InlineKeyboardButton("👤 ملصقات الخاص", callback_data="panel:stickers:0:private"),
+            InlineKeyboardButton("👥 ملصقات المجموعات", callback_data="panel:stickers:0:groups"),
         ],
         [
             InlineKeyboardButton("⭐ المفضلة", callback_data="panel:favs"),
@@ -1199,25 +1200,40 @@ def panel_keyboard() -> InlineKeyboardMarkup:
     ])
 
 
-def stickers_text(store: Store, page: int = 0) -> str:
-    total = store.count_stickers()
+def stickers_text(store: Store, page: int = 0, category: Optional[str] = None) -> str:
+    rows = store.list_stickers(category=category)
+    total = len(rows)
     if not total:
+        if category == "groups":
+            return (
+                "👥 ما في ملصقات مجموعات محفوظة.\n\n"
+                "أضف حزمة: زر «➕ إضافة حزمة» واختر «مجموعات»."
+            )
+        if category == "private":
+            return (
+                "👤 ما في ملصقات خاص محفوظة.\n\n"
+                "أضف حزمة: زر «➕ إضافة حزمة» واختر «خاص»."
+            )
         return (
             "🧩 ما في ملصقات محفوظة.\n\n"
             "أرسل /addsticker وبعدها أرسل الملصق، أو رد على ملصق بالأمر."
         )
     pages = max(1, (total + PANEL_PER_PAGE - 1) // PANEL_PER_PAGE)
     page = max(0, min(page, pages - 1))
+    if category:
+        head = f"{'👥' if category == 'groups' else '👤'} ملصقات {category_label(category)} ({total})"
+    else:
+        head = f"🧩 كل ملصقاتك ({total})"
     return (
-        f"🧩 ملصقاتك ({total}) — صفحة {page + 1} من {pages}\n"
+        f"{head} — صفحة {page + 1} من {pages}\n"
         f"خاص: {store.count_stickers('private')} · مجموعات: {store.count_stickers('groups')}"
         f" · مميزة: {store.count_favorites()}\n\n"
         "زر الملصق يعرضه، 🗑 يحذفه، و⭐ يعلّمه كمفضل (البوت يفضّله بالرد)."
     )
 
 
-def stickers_keyboard(store: Store, page: int = 0) -> InlineKeyboardMarkup:
-    rows = store.list_stickers()
+def stickers_keyboard(store: Store, page: int = 0, category: Optional[str] = None) -> InlineKeyboardMarkup:
+    rows = store.list_stickers(category=category)
     total = len(rows)
     pages = max(1, (total + PANEL_PER_PAGE - 1) // PANEL_PER_PAGE)
     page = max(0, min(page, pages - 1))
@@ -1236,10 +1252,11 @@ def stickers_keyboard(store: Store, page: int = 0) -> InlineKeyboardMarkup:
     if preview_row:
         keyboard.append(preview_row)
 
+    cat_key = category or "all"
     delete_row = []
     for offset, row in enumerate(chunk):
         number = page * PANEL_PER_PAGE + offset + 1
-        delete_row.append(InlineKeyboardButton(f"🗑 {number}", callback_data=f"del:{row[0]}"))
+        delete_row.append(InlineKeyboardButton(f"🗑 {number}", callback_data=f"del:{row[0]}:{cat_key}"))
         if len(delete_row) == 4:
             keyboard.append(delete_row)
             delete_row = []
@@ -1248,9 +1265,9 @@ def stickers_keyboard(store: Store, page: int = 0) -> InlineKeyboardMarkup:
 
     nav = []
     if page > 0:
-        nav.append(InlineKeyboardButton("⬅️ السابق", callback_data=f"panel:stickers:{page - 1}"))
+        nav.append(InlineKeyboardButton("⬅️ السابق", callback_data=f"panel:stickers:{page - 1}:{cat_key}"))
     if page < pages - 1:
-        nav.append(InlineKeyboardButton("التالي ➡️", callback_data=f"panel:stickers:{page + 1}"))
+        nav.append(InlineKeyboardButton("التالي ➡️", callback_data=f"panel:stickers:{page + 1}:{cat_key}"))
     if nav:
         keyboard.append(nav)
 
@@ -1260,7 +1277,7 @@ def stickers_keyboard(store: Store, page: int = 0) -> InlineKeyboardMarkup:
         marked = len(row) > 6 and row[6]
         favorite_row.append(
             InlineKeyboardButton(
-                ("⭐" if marked else "☆") + f" {number}", callback_data=f"fav:{row[0]}"
+                ("⭐" if marked else "☆") + f" {number}", callback_data=f"fav:{row[0]}:{cat_key}"
             )
         )
         if len(favorite_row) == 4:
@@ -1357,7 +1374,7 @@ def favorites_keyboard(store: Store, page: int = 0) -> InlineKeyboardMarkup:
         keyboard.append(nav)
 
     keyboard.append([
-        InlineKeyboardButton("🧩 كل الملصقات", callback_data="panel:stickers"),
+        InlineKeyboardButton("🧩 كل الملصقات", callback_data="panel:stickers:0:all"),
         InlineKeyboardButton("🏠 رجوع", callback_data="panel:home"),
     ])
     return InlineKeyboardMarkup(keyboard)
@@ -1380,11 +1397,13 @@ async def send_panel(context: ContextTypes.DEFAULT_TYPE, message, store: Store) 
         raise
 
 
-async def edit_panel(query, store: Store, page: int = 0, view: str = "home") -> None:
+async def edit_panel(
+    query, store: Store, page: int = 0, view: str = "home", category: Optional[str] = None
+) -> None:
     if view == "favs":
         text, markup = favorites_text(store, page), favorites_keyboard(store, page)
     elif view == "stickers":
-        text, markup = stickers_text(store, page), stickers_keyboard(store, page)
+        text, markup = stickers_text(store, page, category), stickers_keyboard(store, page, category)
     else:
         text, markup = panel_text(store), panel_keyboard()
     try:
@@ -2404,11 +2423,14 @@ async def on_panel_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) 
 
     if data.startswith("panel:stickers"):
         page = 0
+        category = None
         parts = data.split(":")
         if len(parts) > 2 and parts[2].isdigit():
             page = int(parts[2])
+        if len(parts) > 3 and parts[3] in STICKER_CATEGORIES:
+            category = parts[3]
         await query.answer()
-        await edit_panel(query, store, page=page, view="stickers")
+        await edit_panel(query, store, page=page, view="stickers", category=category)
         return
 
     if data == "panel:addpack":
@@ -2455,17 +2477,19 @@ async def on_panel_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         return
 
     if data.startswith("fav:"):
+        parts = data.split(":")
         try:
-            sticker_id = int(data.split(":", 1)[1])
+            sticker_id = int(parts[1])
         except (IndexError, ValueError):
             await query.answer("زر غير معروف.")
             return
+        category = parts[2] if len(parts) > 2 and parts[2] in STICKER_CATEGORIES else None
         state = store.toggle_favorite(sticker_id)
         if state is None:
             await query.answer("هذا الملصق انحذف.")
         else:
             await query.answer("⭐ صار مميز" if state else "شلنا العلامة")
-        await edit_panel(query, store, view="stickers")
+        await edit_panel(query, store, view="stickers", category=category)
         return
 
     if data.startswith("stk:"):
@@ -2484,14 +2508,16 @@ async def on_panel_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         return
 
     if data.startswith("del:"):
+        parts = data.split(":")
         try:
-            sticker_id = int(data.split(":", 1)[1])
+            sticker_id = int(parts[1])
         except (IndexError, ValueError):
             await query.answer("زر غير معروف.")
             return
+        category = parts[2] if len(parts) > 2 and parts[2] in STICKER_CATEGORIES else None
         removed = store.delete_sticker_by_id(sticker_id)
         await query.answer("حذفته 🗑" if removed else "ما لقيته.")
-        await edit_panel(query, store, view="stickers")
+        await edit_panel(query, store, view="stickers", category=category)
         return
 
     await query.answer()
@@ -2672,7 +2698,7 @@ def main() -> None:
         store.count_stickers("groups"),
     )
     LOG.info(
-        "النسخة: panel+packs+fav-5 | owner_ids=%s | فلتر العمر=%ss | سلسلة النماذج=%s",
+        "النسخة: panel+packs+fav-6 | owner_ids=%s | فلتر العمر=%ss | سلسلة النماذج=%s",
         sorted(cfg.owner_ids),
         cfg.max_message_age_seconds,
         model_chain(cfg),

@@ -1930,8 +1930,11 @@ async def maybe_reply(update: Update, context: ContextTypes.DEFAULT_TYPE, messag
 
     reply_text, sticker_index = split_sticker_marker(reply, len(stickers))
     sent_sticker = False
-    if sticker_index:
+    if sticker_index and owner:
+        # الملصقات في محادثة صاحب الحساب الخاصة فقط
         sent_sticker = await send_sticker(context, message, stickers[sticker_index - 1])
+    elif sticker_index:
+        LOG.info("تجاهلنا ملصقًا في رد على %s (الملصقات للخاص فقط)", message.chat_id)
 
     if reply_text:
         try:

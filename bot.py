@@ -810,6 +810,46 @@ def pick_stickers(store: Store, category: str, count: int = 3) -> list:
 STICKER_SEND_MIN_SECONDS = 3
 
 
+STICKER_AFTER_REPLY_PRIVATE = True   # ملصق مميز بعد كل رد في محادثة المالك
+STICKER_AFTER_REPLY_GROUPS = True    # مفعّلة: ملصق مع كل رد في المجموعات كذلك
+
+
+def pick_favorite_sticker(store: Store, chat_id) -> Optional[tuple]:
+    """ملصق عشوائي من المميزة، وما يكرر نفسه مرتين ورا بعض."""
+    rows = store.favorites()
+    if not rows:
+        return None
+    key = f"last_sticker:{chat_id}"
+    last = store.get(key)
+    pool = [row for row in rows if str(row[0]) != str(last)] or rows
+    row = random.choice(pool)
+    store.set(key, str(row[0]))
+    return row
+
+
+async def send_favorite_sticker_after_reply(
+    context: ContextTypes.DEFAULT_TYPE, message, store: Store, enabled: bool
+) -> None:
+    """ملصق مميز بعد الرد — ما يأثر على الرد لو فشل."""
+    if not enabled:
+        return
+    if getattr(message, "business_connection_id", None):
+        return
+    row = pick_favorite_sticker(store, message.chat_id)
+    if row is None:
+        return
+    kwargs = {"chat_id": message.chat_id, "sticker": row[1] or row[2]}
+    chat_type = getattr(getattr(message, "chat", None), "type", None)
+    if chat_type in (ChatType.GROUP, ChatType.SUPERGROUP) and getattr(message, "message_id", None):
+        kwargs["reply_to_message_id"] = message.message_id
+        kwargs["allow_sending_without_reply"] = True
+    try:
+        await context.bot.send_sticker(**kwargs)
+        LOG.info("ملصق مميز بعد الرد: chat=%s id=%s", message.chat_id, row[0])
+    except Exception as exc:  # noqa: BLE001
+        LOG.warning("تعذر إرسال الملصق المميز بعد الرد (%s): %s", message.chat_id, exc)
+
+
 def sticker_send_allowed(store: Store, chat_id: int) -> bool:
     """حد أدنى بين أوامر الملصقات في نفس المحادثة (حماية من التكرار)."""
     key = f"sticker_send:{chat_id}"
@@ -2439,6 +2479,15 @@ async def maybe_reply(update: Update, context: ContextTypes.DEFAULT_TYPE, messag
     store.add_history(chat_key, "me", reply_text or "[ملصق]")
     LOG.info("ردّينا على %s في %s", sender.id, chat_key)
 
+    if reply_text and not is_group and owner:
+        await send_favorite_sticker_after_reply(
+            context, message, store, STICKER_AFTER_REPLY_PRIVATE
+        )
+    elif reply_text and is_group:
+        await send_favorite_sticker_after_reply(
+            context, message, store, STICKER_AFTER_REPLY_GROUPS
+        )
+
 
 class StateSync:
     """يحفظ حالة البوت في ملف داخل ريبو GitHub ويقرأها عند الإقلاع."""
@@ -3102,7 +3151,7 @@ def main() -> None:
         store.count_stickers("groups"),
     )
     LOG.info(
-        "النسخة: panel+packs+fav-24 | owner_ids=%s | فلتر العمر=%ss | سلسلة النماذج=%s",
+        "النسخة: panel+packs+fav-26 | owner_ids=%s | فلتر العمر=%ss | سلسلة النماذج=%s",
         sorted(cfg.owner_ids),
         cfg.max_message_age_seconds,
         model_chain(cfg),

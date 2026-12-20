@@ -31,6 +31,7 @@ from typing import Optional
 import requests
 from telegram import ChatMember, InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.constants import ChatAction, ChatType
+from telegram.error import Conflict
 from telegram.ext import (
     Application,
     BusinessConnectionHandler,
@@ -1191,7 +1192,10 @@ def panel_keyboard() -> InlineKeyboardMarkup:
             InlineKeyboardButton("📊 الحالة", callback_data="panel:status"),
             InlineKeyboardButton("🧩 الملصقات", callback_data="panel:stickers"),
         ],
-        [InlineKeyboardButton("➕ إضافة حزمة", callback_data="panel:addpack")],
+        [
+            InlineKeyboardButton("⭐ المفضلة", callback_data="panel:favs"),
+            InlineKeyboardButton("➕ إضافة حزمة", callback_data="panel:addpack"),
+        ],
     ])
 
 
@@ -1272,6 +1276,93 @@ def stickers_keyboard(store: Store, page: int = 0) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(keyboard)
 
 
+FAVS_PER_PAGE = 12
+FAVS_SHOWN_PER_CATEGORY = 24
+
+
+def favorites_text(store: Store, page: int = 0) -> str:
+    fav_private = store.favorites("private")
+    fav_groups = store.favorites("groups")
+    total = len(fav_private) + len(fav_groups)
+    if not total:
+        head = "⭐ المفضلة — ما في شي مميز بعد."
+    else:
+        head = f"⭐ المفضلة ({total}) — خاص {len(fav_private)} · مجموعات {len(fav_groups)}"
+    return (
+        f"{head}\n"
+        f"من أصل {store.count_stickers()} ملصق\n\n"
+        "⭐ = شيل التمييز · ☆ = علّمها مميزة\n"
+        "(البوت يفضّل المميزة وقت الرد)"
+    )
+
+
+def favorites_keyboard(store: Store, page: int = 0) -> InlineKeyboardMarkup:
+    keyboard = []
+    fav_private = store.favorites("private")
+    fav_groups = store.favorites("groups")
+
+    def button(row, marked: bool, current_page: int) -> InlineKeyboardButton:
+        category = row[5] if len(row) > 5 else "private"
+        tag = "👥" if category == "groups" else "👤"
+        return InlineKeyboardButton(
+            f"{'⭐' if marked else '☆'} {row[3] or '🙂'} {tag}",
+            callback_data=f"favs:{row[0]}:{current_page}",
+        )
+
+    def add_rows(rows, marked: bool, current_page: int) -> None:
+        line = []
+        for row in rows:
+            line.append(button(row, marked, current_page))
+            if len(line) == 4:
+                keyboard.append(line)
+                line = []
+        if line:
+            keyboard.append(line)
+
+    if fav_private:
+        keyboard.append([
+            InlineKeyboardButton(f"— ⭐ خاص ({len(fav_private)}) —", callback_data="favs:noop")
+        ])
+        add_rows(fav_private[:FAVS_SHOWN_PER_CATEGORY], True, page)
+    if fav_groups:
+        keyboard.append([
+            InlineKeyboardButton(f"— ⭐ مجموعات ({len(fav_groups)}) —", callback_data="favs:noop")
+        ])
+        add_rows(fav_groups[:FAVS_SHOWN_PER_CATEGORY], True, page)
+
+    others = [
+        row for row in store.list_stickers(category="private")
+        if not (len(row) > 6 and row[6])
+    ] + [
+        row for row in store.list_stickers(category="groups")
+        if not (len(row) > 6 and row[6])
+    ]
+    pages = max(1, (len(others) + FAVS_PER_PAGE - 1) // FAVS_PER_PAGE)
+    page = max(0, min(page, pages - 1))
+    chunk = others[page * FAVS_PER_PAGE:(page + 1) * FAVS_PER_PAGE]
+    if chunk:
+        keyboard.append([
+            InlineKeyboardButton(
+                f"— ☆ ضيف للمفضلة ({page + 1}/{pages}) —", callback_data="favs:noop"
+            )
+        ])
+        add_rows(chunk, False, page)
+
+    nav = []
+    if page > 0:
+        nav.append(InlineKeyboardButton("⬅️ السابق", callback_data=f"panel:favs:{page - 1}"))
+    if page < pages - 1:
+        nav.append(InlineKeyboardButton("التالي ➡️", callback_data=f"panel:favs:{page + 1}"))
+    if nav:
+        keyboard.append(nav)
+
+    keyboard.append([
+        InlineKeyboardButton("🧩 كل الملصقات", callback_data="panel:stickers"),
+        InlineKeyboardButton("🏠 رجوع", callback_data="panel:home"),
+    ])
+    return InlineKeyboardMarkup(keyboard)
+
+
 async def send_panel(context: ContextTypes.DEFAULT_TYPE, message, store: Store) -> None:
     kwargs = {
         "chat_id": message.chat_id,
@@ -1290,7 +1381,9 @@ async def send_panel(context: ContextTypes.DEFAULT_TYPE, message, store: Store) 
 
 
 async def edit_panel(query, store: Store, page: int = 0, view: str = "home") -> None:
-    if view == "stickers":
+    if view == "favs":
+        text, markup = favorites_text(store, page), favorites_keyboard(store, page)
+    elif view == "stickers":
         text, markup = stickers_text(store, page), stickers_keyboard(store, page)
     else:
         text, markup = panel_text(store), panel_keyboard()
@@ -2283,6 +2376,32 @@ async def on_panel_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         await edit_panel(query, store)
         return
 
+    if data.startswith("panel:favs"):
+        page = 0
+        parts = data.split(":")
+        if len(parts) > 2 and parts[2].isdigit():
+            page = int(parts[2])
+        await query.answer()
+        await edit_panel(query, store, page=page, view="favs")
+        return
+
+    if data.startswith("favs:"):
+        parts = data.split(":")
+        if len(parts) > 1 and parts[1] == "noop":
+            await query.answer()
+            return
+        try:
+            sticker_id = int(parts[1])
+        except (IndexError, ValueError):
+            await query.answer()
+            return
+        page = int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else 0
+        marked = store.toggle_favorite(sticker_id)
+        LOG.info("المفضلة: ملصق %s → %s", sticker_id, "مميز" if marked else "عادي")
+        await query.answer("⭐ صار مميز" if marked else "شلنا التمييز")
+        await edit_panel(query, store, page=page, view="favs")
+        return
+
     if data.startswith("panel:stickers"):
         page = 0
         parts = data.split(":")
@@ -2445,50 +2564,8 @@ def start_health_server(port: int) -> None:
 # ---------------------------------------------------------------------------
 
 
-def main() -> None:
-    cfg = Config.load()
-    logging.basicConfig(
-        level=getattr(logging, cfg.log_level, logging.INFO),
-        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
-    )
-    if not cfg.token:
-        raise SystemExit("TELEGRAM_BOT_TOKEN مطلوب في متغيرات البيئة")
-    if not cfg.gemini_api_key and not cfg.openrouter_api_key:
-        raise SystemExit("لازم GEMINI_API_KEY أو OPENROUTER_API_KEY (واحد على الأقل)")
-    if not cfg.owner_ids:
-        LOG.warning(
-            "OWNER_USER_IDS فاضي: أوامر /away و/back ما راح تُقبل إلا من صاحب اتصال Business."
-        )
-
-    store = Store(cfg.db_path)
-    LOG.info(
-        "القاعدة: %s | ملصقات محفوظة: %s (خاص %s · مجموعات %s)",
-        cfg.db_path,
-        store.count_stickers(),
-        store.count_stickers("private"),
-        store.count_stickers("groups"),
-    )
-    LOG.info(
-        "النسخة: panel+packs+fav-4 | owner_ids=%s | فلتر العمر=%ss | سلسلة النماذج=%s",
-        sorted(cfg.owner_ids),
-        cfg.max_message_age_seconds,
-        model_chain(cfg),
-    )
-    LOG.info(
-        "بدء التشغيل | وضع الغياب حاليًا: %s | النموذج: %s | البديل: %s",
-        "مفعّل" if store.is_away() else "موقوف",
-        cfg.gemini_model,
-        cfg.openrouter_model if cfg.openrouter_api_key else "غير مضبوط",
-    )
-
-    sync = StateSync(cfg, store)
-    sync.load()
-    sync.start()
-    LOG.info(
-        "الحفظ الدائم: %s",
-        "مفعّل (ريبو GitHub)" if sync.enabled else "معطّل (كل نشر يمسح الملصقات)",
-    )
-
+def build_application(cfg: Config, store: Store, sync: "StateSync") -> Application:
+    """يبني التطبيق بكل معالجاته — نستدعيها من جديد لو توقف polling."""
     application: Application = (
         Application.builder().token(cfg.token).post_init(post_init).build()
     )
@@ -2535,12 +2612,93 @@ def main() -> None:
     )
     application.add_error_handler(on_error)
     LOG.info("المعالجات: خاص ✓ · مجموعات ✓ · business ✓ · عضوية المجموعات ✓")
+    return application
+
+
+def run_polling_forever(
+    cfg: Config, store: Store, sync: "StateSync", application: Application
+) -> None:
+    """polling مع إعادة تشغيل: تعارض getUpdates أو خطأ شبكة ما يوقف البوت."""
+    attempt = 0
+    while True:
+        try:
+            application.run_polling(
+                allowed_updates=Update.ALL_TYPES, drop_pending_updates=False
+            )
+            LOG.warning("توقف polling — نعيد التشغيل بعد ٣ ثواني")
+            time.sleep(3)
+        except Conflict:
+            attempt += 1
+            wait = min(60, 5 * attempt)
+            LOG.warning(
+                "تعارض getUpdates (نسخة ثانية تشتغل) — محاولة %s، ننتظر %s ثانية",
+                attempt,
+                wait,
+            )
+            time.sleep(wait)
+        except Exception as exc:  # noqa: BLE001
+            attempt += 1
+            wait = min(60, 5 * attempt)
+            LOG.error("توقف polling: %s — نعيد بعد %s ثانية", exc, wait)
+            time.sleep(wait)
+        try:
+            application = build_application(cfg, store, sync)
+        except Exception as exc:  # noqa: BLE001
+            LOG.error("تعذر بناء التطبيق من جديد: %s", exc)
+            time.sleep(10)
+
+
+def main() -> None:
+    cfg = Config.load()
+    logging.basicConfig(
+        level=getattr(logging, cfg.log_level, logging.INFO),
+        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+    )
+    if not cfg.token:
+        raise SystemExit("TELEGRAM_BOT_TOKEN مطلوب في متغيرات البيئة")
+    if not cfg.gemini_api_key and not cfg.openrouter_api_key:
+        raise SystemExit("لازم GEMINI_API_KEY أو OPENROUTER_API_KEY (واحد على الأقل)")
+    if not cfg.owner_ids:
+        LOG.warning(
+            "OWNER_USER_IDS فاضي: أوامر /away و/back ما راح تُقبل إلا من صاحب اتصال Business."
+        )
+
+    store = Store(cfg.db_path)
+    LOG.info(
+        "القاعدة: %s | ملصقات محفوظة: %s (خاص %s · مجموعات %s)",
+        cfg.db_path,
+        store.count_stickers(),
+        store.count_stickers("private"),
+        store.count_stickers("groups"),
+    )
+    LOG.info(
+        "النسخة: panel+packs+fav-5 | owner_ids=%s | فلتر العمر=%ss | سلسلة النماذج=%s",
+        sorted(cfg.owner_ids),
+        cfg.max_message_age_seconds,
+        model_chain(cfg),
+    )
+    LOG.info(
+        "بدء التشغيل | وضع الغياب حاليًا: %s | النموذج: %s | البديل: %s",
+        "مفعّل" if store.is_away() else "موقوف",
+        cfg.gemini_model,
+        cfg.openrouter_model if cfg.openrouter_api_key else "غير مضبوط",
+    )
+
+    sync = StateSync(cfg, store)
+    sync.load()
+    sync.start()
+    LOG.info(
+        "الحفظ الدائم: %s",
+        "مفعّل (ريبو GitHub)" if sync.enabled else "معطّل (كل نشر يمسح الملصقات)",
+    )
+
+    application = build_application(cfg, store, sync)
 
     if cfg.enable_health_server and cfg.port:
         start_health_server(cfg.port)
 
     LOG.info("البوت يشتغل الآن (polling)")
-    application.run_polling(allowed_updates=Update.ALL_TYPES, drop_pending_updates=False)
+    run_polling_forever(cfg, store, sync, application)
 
 
 if __name__ == "__main__":

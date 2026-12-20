@@ -1686,6 +1686,88 @@ def parse_pack_name(argument: str) -> str:
     return text
 
 
+def parse_emoji_pack_name(argument: str) -> str:
+    """يستخرج اسم حزمة الإيموجي من رابط addemoji."""
+    text = (argument or "").strip()
+    lowered = text.lower()
+    for marker in ("t.me/addemoji/", "addemoji/"):
+        if marker in lowered:
+            name = text[lowered.index(marker) + len(marker):]
+            return name.split("?")[0].split("#")[0].strip().strip("/").split("/")[0]
+    return ""
+
+
+async def import_emoji_pack(
+    context: ContextTypes.DEFAULT_TYPE,
+    store: Store,
+    argument: str,
+    chat_id: int,
+    added_by: str,
+    category: str = DEFAULT_STICKER_CATEGORY,
+    favorite: bool = True,
+) -> str:
+    """يحوّل حزمة إيموجي مخصص إلى ملصقات قابلة للإرسال.
+
+    تيليجرام ما يسمح بإرسال إيموجي الحزمة كملصق (can't send emoji stickers in messages)،
+    فنسحب ملف كل عنصر بـ getFile ونعيد رفعه كملصق في محادثة المالك، ونحفظ الـ file_id الجديد.
+    """
+    name = parse_emoji_pack_name(argument)
+    if not name:
+        return "أرسل رابط حزمة إيموجي مثل: https://t.me/addemoji/NAME"
+    try:
+        pack = await context.bot.get_sticker_set(name)
+    except Exception as exc:  # noqa: BLE001
+        LOG.info("getStickerSet (emoji) فشل (%s): %s", name, exc)
+        return f"ما لقيت حزمة إيموجي باسم {name}. تأكد من الرابط."
+    items = list(getattr(pack, "stickers", []) or [])
+    if not items:
+        return f"الحزمة {name} ما فيها عناصر."
+
+    added = 0
+    failed = 0
+    for sticker in items:
+        try:
+            file = await context.bot.get_file(sticker.file_id)
+            data = await file.download_as_bytearray()
+            sent = await context.bot.send_sticker(chat_id=chat_id, sticker=bytes(data))
+            new_sticker = getattr(sent, "sticker", None)
+            if new_sticker is None:
+                failed += 1
+                continue
+            new_id = store.add_sticker(
+                new_sticker.file_id,
+                getattr(new_sticker, "file_unique_id", None),
+                getattr(sticker, "emoji", "") or "",
+                added_by,
+                f"emoji:{name}",
+                category,
+            )
+            if new_id is None:
+                continue
+            added += 1
+            if favorite:
+                store.toggle_favorite(new_id)
+            await asyncio.sleep(0.25)
+        except Exception as exc:  # noqa: BLE001
+            failed += 1
+            LOG.warning("تعذر تحويل عنصر إيموجي %s: %s", getattr(sticker, "custom_emoji_id", "?"), exc)
+            await asyncio.sleep(0.5)
+    LOG.info(
+        "حزمة إيموجي %s: انضاف %s ملصق، فشل %s، تصنيف=%s مميز=%s",
+        name, added, failed, category, favorite,
+    )
+    lines = [f"حزمة إيموجي {name} ({category_label(category)}): انضاف {added} ملصق قابل للإرسال."]
+    if failed:
+        lines.append(f"تعذّر تحويل {failed} عنصر.")
+    if favorite and added:
+        lines.append(f"وعلّمتها مميزة ⭐ (المميزة الحالية: {store.count_favorites()}).")
+    lines.append(
+        f"المجموع الحالي: {store.count_stickers()} ملصق "
+        f"(خاص {store.count_stickers('private')} · مجموعات {store.count_stickers('groups')})."
+    )
+    return "\n".join(lines)
+
+
 def sticker_kind(sticker) -> str:
     if getattr(sticker, "is_animated", False):
         return "متحرك"
@@ -1919,6 +2001,22 @@ async def handle_owner_commands(
         await send_reply(context, message, reply)
         return True
 
+    if word == "/addemoji":
+        if not argument:
+            await send_reply(
+                context,
+                message,
+                "أرسل رابط حزمة الإيموجي بعد الأمر، مثال:\n/addemoji https://t.me/addemoji/NAME",
+            )
+            return True
+        category, favorite, arg = parse_pack_intent(argument)
+        reply = await import_emoji_pack(
+            context, store, arg or argument, message.chat_id, str(message.from_user.id),
+            category, favorite or True,
+        )
+        await send_reply(context, message, reply)
+        return True
+
     if word == "/cancel":
         set_pack_wait(store, message.from_user.id, False)
         set_sticker_wait(store, message.from_user.id, False)
@@ -2123,13 +2221,23 @@ async def maybe_reply(update: Update, context: ContextTypes.DEFAULT_TYPE, messag
                 await import_pack(context, store, pack_arg, str(sender.id), category, favorite),
             )
             return
-        # رابط إيموجي/ثيم → رسالة واضحة بدل ما يروح للموديل
-        if text and ("addemoji" in text.lower() or "addtheme" in text.lower()):
+        # رابط إيموجي → نحوّله لملصقات قابلة للإرسال
+        if text and "addemoji" in text.lower():
+            intent_category, intent_favorite, intent_arg = parse_pack_intent(text)
             await send_reply(
                 context,
                 message,
-                "هذا رابط إيموجي مو حزمة ملصقات — أرسل رابط addstickers.\n"
-                "مثال: https://t.me/addstickers/NAME",
+                await import_emoji_pack(
+                    context, store, intent_arg or text, message.chat_id, str(sender.id),
+                    intent_category, intent_favorite or True,
+                ),
+            )
+            return
+        if text and "addtheme" in text.lower():
+            await send_reply(
+                context,
+                message,
+                "هذا رابط ثيم مو حزمة ملصقات — أرسل رابط addstickers أو addemoji.",
             )
             return
         # رابط حزمة لوحده (بدون أمر) → نضيفه على طول، خاص افتراضيًا
@@ -2153,7 +2261,7 @@ async def maybe_reply(update: Update, context: ContextTypes.DEFAULT_TYPE, messag
                 context,
                 message,
                 "أمر غير معروف. الأوامر: /start /away /back /status /stickers /addsticker "
-                "/addpack /delsticker /fav /favs /cancel",
+                "/addpack /addemoji /delsticker /fav /favs /cancel",
             )
             return
         # صاحب الحساب في الخاص: نكمل ونرد دايمًا، بدون شرط وضع الغياب.
@@ -2889,7 +2997,7 @@ def build_application(cfg: Config, store: Store, sync: "StateSync") -> Applicati
     application.add_handler(
         CommandHandler(
             [
-                "away", "back", "status", "addsticker", "addpack",
+                "away", "back", "status", "addsticker", "addpack", "addemoji",
                 "stickers", "delsticker", "fav", "favs", "cancel",
             ],
             on_owner_command,
@@ -2994,7 +3102,7 @@ def main() -> None:
         store.count_stickers("groups"),
     )
     LOG.info(
-        "النسخة: panel+packs+fav-23 | owner_ids=%s | فلتر العمر=%ss | سلسلة النماذج=%s",
+        "النسخة: panel+packs+fav-24 | owner_ids=%s | فلتر العمر=%ss | سلسلة النماذج=%s",
         sorted(cfg.owner_ids),
         cfg.max_message_age_seconds,
         model_chain(cfg),

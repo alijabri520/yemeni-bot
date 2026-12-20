@@ -1756,10 +1756,11 @@ async def maybe_reply(update: Update, context: ContextTypes.DEFAULT_TYPE, messag
     if sender is None or sender.is_bot:
         return
     chat_type = message.chat.type
-    is_group = chat_type in (ChatType.GROUP, ChatType.SUPERGROUP)
-    if chat_type != ChatType.PRIVATE and not is_group:
-        LOG.debug("تجاهل رسالة من نوع شات %s", chat_type)
+    # البوت يشتغل في الخاص فقط (محادثة صاحب الحساب أو محادثات Business). لا ردود مجموعات.
+    if chat_type != ChatType.PRIVATE:
+        LOG.info("تجاهل رسالة من شات نوعه %s (ما نرد في المجموعات)", chat_type)
         return
+    is_group = False
 
     connection_id = getattr(message, "business_connection_id", None)
     text = message_text(message)

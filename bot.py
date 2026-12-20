@@ -19,6 +19,7 @@ import base64
 import json
 import logging
 import os
+import random
 import re
 import sqlite3
 import threading
@@ -111,14 +112,14 @@ class Config:
             ),
             owner_ids=frozenset(owners),
             db_path=_env_str("DB_PATH", "data/bot.db"),
-            history_turns=max(0, _env_int("HISTORY_TURNS", 8)),
+            history_turns=max(0, _env_int("HISTORY_TURNS", 6)),
             max_reply_chars=max(40, _env_int("MAX_REPLY_CHARS", 300)),
             rate_limit_per_hour=max(1, _env_int("RATE_LIMIT_PER_HOUR", 20)),
             min_seconds_between_replies=max(0, _env_int("MIN_SECONDS_BETWEEN_REPLIES", 4)),
             group_rate_limit_per_hour=max(1, _env_int("GROUP_RATE_LIMIT_PER_HOUR", 10)),
             group_min_seconds=max(5, _env_int("GROUP_MIN_SECONDS_BETWEEN_REPLIES", 60)),
             max_message_age_seconds=max(0, _env_int("MAX_MESSAGE_AGE_SECONDS", 600)),
-            http_timeout=max(5, _env_int("HTTP_TIMEOUT", 25)),
+            http_timeout=max(5, _env_int("HTTP_TIMEOUT", 12)),
             temperature=_env_float("TEMPERATURE", 0.85),
             log_level=_env_str("LOG_LEVEL", "INFO").upper(),
             enable_health_server=_env_bool("ENABLE_HEALTH_SERVER", True),
@@ -157,7 +158,8 @@ CREATE TABLE IF NOT EXISTS stickers (
     added_by TEXT,
     ts INTEGER NOT NULL,
     set_name TEXT,
-    category TEXT DEFAULT 'private'
+    category TEXT DEFAULT 'private',
+    favorite INTEGER DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS connections (
     connection_id TEXT PRIMARY KEY,
@@ -195,6 +197,10 @@ class Store:
             if "category" not in columns:
                 self._conn.execute(
                     "ALTER TABLE stickers ADD COLUMN category TEXT DEFAULT 'private'"
+                )
+            if "favorite" not in columns:
+                self._conn.execute(
+                    "ALTER TABLE stickers ADD COLUMN favorite INTEGER DEFAULT 0"
                 )
 
     # --- الحالة ---
@@ -323,7 +329,10 @@ class Store:
             return int(cur.lastrowid)
 
     def list_stickers(self, limit: Optional[int] = None, category: Optional[str] = None) -> list:
-        sql = "SELECT id, file_id, unique_file_id, emoji, set_name, category FROM stickers"
+        sql = (
+            "SELECT id, file_id, unique_file_id, emoji, set_name, category, "
+            "COALESCE(favorite, 0) FROM stickers"
+        )
         params: list = []
         if category:
             sql += " WHERE COALESCE(category, 'private') = ?"
@@ -388,10 +397,48 @@ class Store:
     def sticker_by_id(self, sticker_id: int) -> Optional[tuple]:
         with self._lock:
             row = self._conn.execute(
-                "SELECT id, file_id, unique_file_id, emoji FROM stickers WHERE id = ?",
+                "SELECT id, file_id, unique_file_id, emoji, set_name, category, "
+                "COALESCE(favorite, 0) FROM stickers WHERE id = ?",
                 (sticker_id,),
             ).fetchone()
         return row
+
+    def sticker_by_file(self, file_id: str, unique_file_id: Optional[str]) -> Optional[tuple]:
+        with self._lock:
+            if unique_file_id:
+                row = self._conn.execute(
+                    "SELECT id, file_id, unique_file_id, emoji, set_name, category, "
+                    "COALESCE(favorite, 0) FROM stickers "
+                    "WHERE unique_file_id = ? OR file_id = ? LIMIT 1",
+                    (unique_file_id, file_id),
+                ).fetchone()
+            else:
+                row = self._conn.execute(
+                    "SELECT id, file_id, unique_file_id, emoji, set_name, category, "
+                    "COALESCE(favorite, 0) FROM stickers WHERE file_id = ? LIMIT 1",
+                    (file_id,),
+                ).fetchone()
+        return row
+
+    def toggle_favorite(self, sticker_id: int) -> Optional[int]:
+        with self._lock, self._conn:
+            row = self._conn.execute(
+                "SELECT COALESCE(favorite, 0) FROM stickers WHERE id = ?", (sticker_id,)
+            ).fetchone()
+            if row is None:
+                return None
+            new_value = 0 if int(row[0]) else 1
+            self._conn.execute(
+                "UPDATE stickers SET favorite = ? WHERE id = ?", (new_value, sticker_id)
+            )
+            return new_value
+
+    def favorites(self, category: Optional[str] = None) -> list:
+        rows = self.list_stickers(category=category)
+        return [row for row in rows if len(row) > 6 and row[6]]
+
+    def count_favorites(self, category: Optional[str] = None) -> int:
+        return len(self.favorites(category))
 
     def delete_sticker_by_id(self, sticker_id: int) -> bool:
         with self._lock, self._conn:
@@ -484,6 +531,8 @@ STICKER_BLOCK = """
 {items}
 
 لو الموقف يناسب ملصقًا منها، ضع في آخر سطر من ردك: #ملصق: الرقم
+- الملصق المعلَّم ⭐ مفضل عندك: لو فيه أكثر من ملصق مناسب، اختر من المفضلة.
+- لو الطرف الآخر أرسل ملصقًا، رد بملصق (بدون كلام) من الملصقات المتاحة.
 - استخدمها نادرًا: مرة كل عدة ردود، وليس في كل رد.
 - امتنع تمامًا في المواضيع الجدية أو الحزينة أو الغاضبة أو الرسمية.
 - لا تذكر الملصق في الكلام، ولا تكتب أي شي عن الملصق.
@@ -496,9 +545,34 @@ def build_system_prompt(stickers: list) -> str:
     if not stickers:
         return SYSTEM_PROMPT_TEMPLATE.format(sticker_block="")
     items = "\n".join(
-        f"{idx} — {row[3] or '🙂'}" for idx, row in enumerate(stickers, start=1)
+        f"{idx} — {row[3] or '🙂'}" + (" ⭐" if len(row) > 6 and row[6] else "")
+        for idx, row in enumerate(stickers, start=1)
     )
     return SYSTEM_PROMPT_TEMPLATE.format(sticker_block=STICKER_BLOCK.format(items=items))
+
+
+STICKER_REQUEST_WORDS = ("ملصق", "ملصقات", "ستيكر", "sticker")
+STICKER_REQUEST_VERBS = (
+    "ارسل", "أرسل", "ارسلي", "أرسلي", "ورني", "ورّني", "ورينا", "عطني", "أعطني",
+    "ابغى", "أبغى", "ابعت", "هات", "جيب", "أبي",
+)
+
+
+def wants_sticker(text: str) -> bool:
+    """هل الطلب بالكلام: أرسل/ورني ملصق؟"""
+    low = (text or "").lower()
+    if not any(word in low for word in STICKER_REQUEST_WORDS):
+        return False
+    return any(verb in low for verb in STICKER_REQUEST_VERBS)
+
+
+def pick_sticker(store: Store, category: str) -> Optional[tuple]:
+    """يختار ملصقًا من التصنيف: المفضلة أولًا، وإلا أي ملصق منه."""
+    rows = store.list_stickers(category=category)
+    if not rows:
+        return None
+    favorites = [row for row in rows if len(row) > 6 and row[6]]
+    return random.choice(favorites or rows)
 
 
 def split_sticker_marker(text: str, count: int) -> tuple:
@@ -519,7 +593,25 @@ def split_sticker_marker(text: str, count: int) -> tuple:
     return "\n".join(lines).strip(), index
 
 
-GEMINI_FALLBACK_MODELS = ("gemini-flash-latest", "gemini-3.1-flash-lite")
+FAST_MODEL = "gemini-3.1-flash-lite"
+BACKUP_MODELS = ("gemini-3.5-flash", "gemini-2.5-flash-lite")
+SLOW_MODELS = {"gemini-3.5-flash", "gemini-flash-latest", "gemini-3-flash-preview"}
+
+
+def model_chain(cfg: Config) -> list:
+    """الأسرع أولًا: النماذج البطيئة ما تتصدّر أبدًا."""
+    chain = []
+    configured = (cfg.gemini_model or "").strip()
+    if configured and configured not in SLOW_MODELS:
+        chain.append(configured)
+    chain.append(FAST_MODEL)
+    for model in BACKUP_MODELS:
+        chain.append(model)
+    ordered = []
+    for model in chain:
+        if model and model not in ordered:
+            ordered.append(model)
+    return ordered
 
 ROLE_CUSTOMER = "الطرف الآخر"
 ROLE_ME = "أنا"
@@ -564,7 +656,7 @@ def _gemini_reply(
     }
     generation = {
         "temperature": cfg.temperature,
-        "maxOutputTokens": 700,
+        "maxOutputTokens": 220,
         "topP": 0.95,
     }
 
@@ -591,13 +683,9 @@ def _gemini_reply(
     if resp.status_code == 400 and with_thinking:
         resp = post(build(False))
 
-    # ازدحام مؤقت: محاولة ثانية واحدة بعد وقفة قصيرة
+    # ازدحام مؤقت: نروح للنموذج التالي فورًا بدل الانتظار
     if resp.status_code in (429, 500, 502, 503, 504):
-        time.sleep(1.5)
-        try:
-            resp = post(build(False))
-        except requests.RequestException as exc:
-            raise RuntimeError(f"gemini {model}: تعذر الاتصال ({type(exc).__name__})") from exc
+        raise RuntimeError(f"gemini {model}: مزحوم ({resp.status_code})")
 
     if resp.status_code != 200:
         detail = ""
@@ -671,9 +759,7 @@ def generate_reply(
     media = media or {}
     turns = build_turns(history, incoming, media.get("note", ""))
     system = build_system_prompt(stickers or [])
-    models = [cfg.gemini_model] + [
-        m for m in GEMINI_FALLBACK_MODELS if m != cfg.gemini_model
-    ]
+    models = model_chain(cfg)
     providers = []
     for model in models:
         providers.append((
@@ -851,8 +937,9 @@ def stickers_text(store: Store, page: int = 0) -> str:
     page = max(0, min(page, pages - 1))
     return (
         f"🧩 ملصقاتك ({total}/{STICKER_TOTAL_LIMIT}) — صفحة {page + 1} من {pages}\n"
-        f"خاص: {store.count_stickers('private')} · مجموعات: {store.count_stickers('groups')}\n\n"
-        "اضغط على زر الملصق يوصلك للمعاينة، و🗑 يحذفه."
+        f"خاص: {store.count_stickers('private')} · مجموعات: {store.count_stickers('groups')}"
+        f" · مميزة: {store.count_favorites()}\n\n"
+        "زر الملصق يعرضه، 🗑 يحذفه، و⭐ يعلّمه كمفضل (البوت يفضّله بالرد)."
     )
 
 
@@ -893,6 +980,21 @@ def stickers_keyboard(store: Store, page: int = 0) -> InlineKeyboardMarkup:
         nav.append(InlineKeyboardButton("التالي ➡️", callback_data=f"panel:stickers:{page + 1}"))
     if nav:
         keyboard.append(nav)
+
+    favorite_row = []
+    for offset, row in enumerate(chunk):
+        number = page * PANEL_PER_PAGE + offset + 1
+        marked = len(row) > 6 and row[6]
+        favorite_row.append(
+            InlineKeyboardButton(
+                ("⭐" if marked else "☆") + f" {number}", callback_data=f"fav:{row[0]}"
+            )
+        )
+        if len(favorite_row) == 4:
+            keyboard.append(favorite_row)
+            favorite_row = []
+    if favorite_row:
+        keyboard.append(favorite_row)
 
     keyboard.append([
         InlineKeyboardButton("➕ إضافة حزمة", callback_data="panel:addpack"),
@@ -1100,8 +1202,14 @@ def pack_wait_key(user_id: int) -> str:
     return f"pack_wait:{user_id}"
 
 
-def set_pack_wait(store: Store, user_id: int, active: bool) -> None:
+def set_pack_wait(store: Store, user_id: int, active: bool, category: str = "") -> None:
     store.set(pack_wait_key(user_id), str(int(time.time())) if active else "")
+    store.set(f"pack_wait_cat:{user_id}", category if active else "")
+
+
+def pack_wait_category(store: Store, user_id: int) -> str:
+    category = store.get(f"pack_wait_cat:{user_id}") or DEFAULT_STICKER_CATEGORY
+    return category if category in STICKER_CATEGORIES else DEFAULT_STICKER_CATEGORY
 
 
 def pack_wait_active(store: Store, user_id: int) -> bool:
@@ -1265,6 +1373,56 @@ async def handle_owner_commands(
         await send_reply(context, message, reply)
         return True
 
+    if word in ("/fav", "/favs"):
+        if word == "/favs":
+            rows = store.favorites()
+            if not rows:
+                await send_reply(
+                    context, message, "ما في ملصقات مميزة. علّم ملصقًا بزر ⭐ في اللوحة أو /fav رقم."
+                )
+                return True
+            lines = [f"ملصقاتك المميزة ({len(rows)}):"]
+            for cat in ("private", "groups"):
+                cat_rows = store.favorites(cat)
+                lines.append("")
+                lines.append(f"{category_label(cat)} ({len(cat_rows)}):")
+                if not cat_rows:
+                    lines.append("  ما في شي مميز")
+                    continue
+                for row in cat_rows:
+                    lines.append(
+                        f"  {row[0]} — {row[3] or '🙂'} ({row[4] or 'بدون حزمة'}) ⭐"
+                    )
+            await send_reply(context, message, "\n".join(lines))
+            for row in rows[:5]:
+                await send_sticker(context, message, row)
+            return True
+
+        replied = getattr(message, "reply_to_message", None)
+        target = getattr(replied, "sticker", None) if replied else None
+        sticker_id = None
+        if target is not None:
+            row = store.sticker_by_file(
+                target.file_id, getattr(target, "file_unique_id", None)
+            )
+            if row is None:
+                await send_reply(context, message, "هذا الملصق مو محفوظ. احفظه أولًا بـ /addsticker.")
+                return True
+            sticker_id = row[0]
+        elif argument.strip().isdigit():
+            sticker_id = int(argument.strip())
+        else:
+            await send_reply(context, message, "قل لي رقم الملصق: /fav 3 — أو رد على الملصق بـ /fav.")
+            return True
+        state = store.toggle_favorite(sticker_id)
+        if state is None:
+            await send_reply(context, message, f"ما لقيت ملصق برقم {sticker_id}.")
+            return True
+        await send_reply(
+            context, message, f"⭐ علّمت الملصق {sticker_id} كمفضل." if state else f"شلت علامة الملصق {sticker_id}."
+        )
+        return True
+
     if word == "/stickers":
         rows = store.list_stickers()
         if not rows:
@@ -1301,7 +1459,8 @@ async def handle_owner_commands(
             pack = row[4] if len(row) > 4 and row[4] else ""
             cat = category_label(row[5] if len(row) > 5 else DEFAULT_STICKER_CATEGORY)
             tag = f"{pack} · {cat}" if pack else cat
-            lines.append(f"{index} — {emoji} ({tag})")
+            star = " ⭐" if len(row) > 6 and row[6] else ""
+            lines.append(f"{index} — {emoji} ({tag}){star}")
         if page < pages:
             lines.append(f"\nالصفحة التالية: /stickers {page + 1}")
         await send_reply(context, message, "\n".join(lines))
@@ -1383,8 +1542,11 @@ async def maybe_reply(update: Update, context: ContextTypes.DEFAULT_TYPE, messag
             await send_reply(context, message, save_sticker(store, message.sticker, str(sender.id)))
             return
         if text and pack_wait_active(store, sender.id) and not text.startswith("/"):
+            chosen = pack_wait_category(store, sender.id)
             set_pack_wait(store, sender.id, False)
             category, pack_arg = parse_pack_argument(text)
+            if category == DEFAULT_STICKER_CATEGORY:
+                category = chosen
             await send_reply(
                 context,
                 message,
@@ -1449,6 +1611,25 @@ async def maybe_reply(update: Update, context: ContextTypes.DEFAULT_TYPE, messag
         chat_key = f"private:{sender.id}"
     history = store.history(chat_key, cfg.history_turns)
     sticker_category = "groups" if is_group else "private"
+
+    # ملصق بملصق: نرد بملصق من نفس التصنيف (المفضلة أولًا) بدون كلام
+    if message.sticker is not None:
+        row = pick_sticker(store, sticker_category)
+        if row is not None and await send_sticker(context, message, row):
+            store.add_history(chat_key, "customer", "[ملصق]")
+            store.add_history(chat_key, "me", "[ملصق]")
+            LOG.info("ردّينا بملصق على ملصق لـ%s (%s)", sender.id, row[0])
+            return
+
+    # طلب بالكلام: «أرسل ملصق» → من تصنيف خاص
+    if text and wants_sticker(text):
+        row = pick_sticker(store, DEFAULT_STICKER_CATEGORY)
+        if row is not None and await send_sticker(context, message, row):
+            store.add_history(chat_key, "customer", text)
+            store.add_history(chat_key, "me", "[ملصق]")
+            LOG.info("أرسلنا ملصقًا بطلب صريح من %s (%s)", sender.id, row[0])
+            return
+
     stickers = (
         store.list_stickers(category=sticker_category)
         if store.count_stickers(sticker_category)
@@ -1609,12 +1790,60 @@ async def on_panel_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         return
 
     if data == "panel:addpack":
-        set_pack_wait(store, query.from_user.id, True)
-        await query.answer("أرسل رابط الحزمة")
-        kwargs = {"chat_id": query.message.chat_id, "text": ADD_PACK_HINT}
+        await query.answer()
+        markup = InlineKeyboardMarkup([
+            [
+                InlineKeyboardButton("خاص 👤", callback_data="packcat:private"),
+                InlineKeyboardButton("مجموعات 👥", callback_data="packcat:groups"),
+            ],
+            [InlineKeyboardButton("🏠 رجوع", callback_data="panel:home")],
+        ])
+        try:
+            await query.edit_message_text(
+                "➕ إضافة حزمة ملصقات\n\nوين تنضاف الحزمة؟\n"
+                "خاص 👤 = محادثاتك الخاصة · مجموعات 👥 = ردود المجموعات",
+                reply_markup=markup,
+            )
+        except Exception:  # noqa: BLE001
+            await context.bot.send_message(
+                chat_id=query.message.chat_id,
+                text="➕ وين تنضاف الحزمة؟ خاص 👤 أو مجموعات 👥",
+                reply_markup=markup,
+            )
+        return
+
+    if data.startswith("packcat:"):
+        category = data.split(":", 1)[1]
+        if category not in STICKER_CATEGORIES:
+            category = DEFAULT_STICKER_CATEGORY
+        set_pack_wait(store, query.from_user.id, True, category)
+        await query.answer(f"تصنيف {category_label(category)}")
+        kwargs = {
+            "chat_id": query.message.chat_id,
+            "text": (
+                f"➕ حزمة جديدة — تصنيف {category_label(category)}\n\n"
+                "أرسل رابط الحزمة أو اسمها الحين (خلال ٥ دقايق):\n"
+                "https://t.me/addstickers/NAME\n\n"
+                f"الحد {STICKER_PACK_LIMIT} ملصق للحزمة، و{STICKER_TOTAL_LIMIT} إجمالي."
+            ),
+        }
         if connection_id:
             kwargs["business_connection_id"] = connection_id
         await context.bot.send_message(**kwargs)
+        return
+
+    if data.startswith("fav:"):
+        try:
+            sticker_id = int(data.split(":", 1)[1])
+        except (IndexError, ValueError):
+            await query.answer("زر غير معروف.")
+            return
+        state = store.toggle_favorite(sticker_id)
+        if state is None:
+            await query.answer("هذا الملصق انحذف.")
+        else:
+            await query.answer("⭐ صار مميز" if state else "شلنا العلامة")
+        await edit_panel(query, store, view="stickers")
         return
 
     if data.startswith("stk:"):
@@ -1730,9 +1959,10 @@ def main() -> None:
 
     store = Store(cfg.db_path)
     LOG.info(
-        "النسخة: panel+addpack-2 | owner_ids=%s | فلتر العمر=%ss",
+        "النسخة: panel+packs+fav-3 | owner_ids=%s | فلتر العمر=%ss | سلسلة النماذج=%s",
         sorted(cfg.owner_ids),
         cfg.max_message_age_seconds,
+        model_chain(cfg),
     )
     LOG.info(
         "بدء التشغيل | وضع الغياب حاليًا: %s | النموذج: %s | البديل: %s",
@@ -1754,7 +1984,10 @@ def main() -> None:
     )
     application.add_handler(
         CommandHandler(
-            ["away", "back", "status", "addsticker", "addpack", "stickers", "delsticker"],
+            [
+                "away", "back", "status", "addsticker", "addpack",
+                "stickers", "delsticker", "fav", "favs",
+            ],
             on_owner_command,
             filters=filters.ChatType.PRIVATE,
         )

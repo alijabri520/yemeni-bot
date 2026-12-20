@@ -1180,7 +1180,7 @@ async def describe_media(context: ContextTypes.DEFAULT_TYPE, message) -> dict:
 
 
 async def send_sticker(context: ContextTypes.DEFAULT_TYPE, message, row) -> bool:
-    sticker_id = row[2] or row[1]
+    sticker_id = row[1] or row[2]
     kwargs = {"chat_id": message.chat_id, "sticker": sticker_id}
     connection_id = getattr(message, "business_connection_id", None)
     if connection_id:
@@ -2037,7 +2037,14 @@ def main() -> None:
 
     store = Store(cfg.db_path)
     LOG.info(
-        "النسخة: panel+packs+fav-3 | owner_ids=%s | فلتر العمر=%ss | سلسلة النماذج=%s",
+        "القاعدة: %s | ملصقات محفوظة: %s (خاص %s · مجموعات %s)",
+        cfg.db_path,
+        store.count_stickers(),
+        store.count_stickers("private"),
+        store.count_stickers("groups"),
+    )
+    LOG.info(
+        "النسخة: panel+packs+fav-4 | owner_ids=%s | فلتر العمر=%ss | سلسلة النماذج=%s",
         sorted(cfg.owner_ids),
         cfg.max_message_age_seconds,
         model_chain(cfg),

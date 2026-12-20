@@ -822,7 +822,7 @@ def split_sticker_marker(text: str, count: int) -> tuple:
 
 
 FAST_MODEL = "gemini-3.1-flash-lite"
-WAKE_WORDS = ("فوفو",)
+WAKE_WORDS = ("فوفو", "فوفه")  # الاسم المعروض في تيليجرام صار «فوفه»
 _TASHKEEL_RE = re.compile(r"[\u064B-\u0652\u0670\u0640]")
 _AR_NORMALIZE = str.maketrans({
     "أ": "ا", "إ": "ا", "آ": "ا", "ٱ": "ا",

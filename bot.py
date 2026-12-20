@@ -1670,9 +1670,15 @@ def parse_pack_name(argument: str) -> str:
     text = (argument or "").strip()
     if not text:
         return ""
+    lowered = text.lower()
+    if "addemoji" in lowered or "addtheme" in lowered or "addemoji/" in lowered:
+        return ""
+    if "://" in lowered or "t.me/" in lowered:
+        if "addstickers" not in lowered:
+            return ""  # رابط مو حزمة ملصقات
     for marker in ("t.me/addstickers/", "addstickers/"):
-        if marker in text:
-            text = text.split(marker)[-1]
+        if marker in lowered:
+            text = text[lowered.index(marker) + len(marker):]
             break
     text = text.split("?")[0].split("#")[0].strip().strip("/")
     if "/" in text:
@@ -1759,6 +1765,17 @@ async def import_pack(
     argument = parsed_argument
     name = parse_pack_name(argument)
     if not name:
+        lowered_arg = (argument or "").lower()
+        if "addemoji" in lowered_arg or "addtheme" in lowered_arg:
+            return (
+                "هذا رابط إيموجي مو حزمة ملصقات — أرسل رابط addstickers.\n"
+                "مثال: https://t.me/addstickers/NAME"
+            )
+        if "://" in lowered_arg or "t.me/" in lowered_arg:
+            return (
+                "هذا الرابط مو رابط حزمة ملصقات — لازم يكون فيه addstickers.\n"
+                "مثال: https://t.me/addstickers/NAME"
+            )
         return "اكتب اسم الحزمة أو رابطها، مثال: /addpack https://t.me/addstickers/NAME"
     try:
         pack = await context.bot.get_sticker_set(name)
@@ -2937,7 +2954,7 @@ def main() -> None:
         store.count_stickers("groups"),
     )
     LOG.info(
-        "النسخة: panel+packs+fav-21 | owner_ids=%s | فلتر العمر=%ss | سلسلة النماذج=%s",
+        "النسخة: panel+packs+fav-22 | owner_ids=%s | فلتر العمر=%ss | سلسلة النماذج=%s",
         sorted(cfg.owner_ids),
         cfg.max_message_age_seconds,
         model_chain(cfg),

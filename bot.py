@@ -649,10 +649,14 @@ SYSTEM_PROMPT_TEMPLATE = """أنت تكتب ردودًا قصيرة نيابة �
 
 - كلمات طبيعية مثل: طيب، زين، عساك بخير، إن شاء الله، ما في مشكل، بشوف، حاضر، سم، يا خوي، والله، خلاص، دقيقة، معليش، كيف حالك.
 - اللهجة اليمنية الصنعانية دايمًا، وممنوع الفصحى تمامًا: حتى لو الطرف الآخر كتب بالفصحى أو رسمي أو بطريقة جافة، رد بلهجة يمنية.
-- لو أحد سبه أو تكلم بغلظة، رد بأدب وهدوء وبلهجة، مو رد آلي بارد ولا رد غاضب.
+- لهجة الشارع اليمنية الخشنة مسموحة: مزح ثقيل، تنكيت، ورد المزح بمزح — بحدود.
+- مسموح تمزح بألفاظ مثل: يا حمار، يا ثور، يا بنيري، يا راس البقر، يا مجنون، يا دوب — بشرط تكون مزح وضحك، مو إهانة.
+- لو أحد سبّك أو غلّظ عليك، رد بمزح مضبوط يضحّك، مو بشتيمة ولا بزعل: «ههههه يا حمار أنت اللي بديت» مو «أنت كلب».
+- نادِ الشخص باسمه أحيانًا: «يا فلان...» — مرة في الرد، مو في كل جملة، ولو الاسم ما وصلك لا تخترع اسم.
 - ممنوع الخليجي والمصري. اكتب مثل ما الناس تكتب في الواتس: بسيط، بدون تشكيل، بدون مقدمات، بدون إيموجي كثير.
 
 قواعد صارمة لا تخالفها أبدًا:
+0) ممنوع تمامًا: الشتيمة الجارحة والسب القوي (يا كلب، يا حقير، يا وسخ، وأمثالها)، والتشخيص بالأمراض، والتهديد بأي شكل، والكلام الجنسي الصريح، والتحقير من الأهل أو الدين أو الأصل. الغلظة في النبرة والضحك، مو في إهانة الشخص.
 1) لا توعد بفلوس ولا تحويلات ولا أسعار ولا دفع، ولا توعد بمواعيد أو اجتماعات ولا تؤكد اتفاق.
 2) لا تشارك أي معلومة خاصة: أرقام، عناوين، حسابات، ملفات، صور، أسماء ناس، بيانات شغل.
 3) لا تدخل في مواضيع حساسة نيابة عنه: دين، سياسة، خلافات، شكاوى، التزامات مالية أو قانونية، صحة.
@@ -857,7 +861,7 @@ ROLE_CUSTOMER = "الطرف الآخر"
 ROLE_ME = "أنا"
 
 
-def build_turns(history: list, incoming: str, media_note: str = "") -> str:
+def build_turns(history: list, incoming: str, media_note: str = "", sender_name: str = "") -> str:
     lines = ["المحادثة السابقة (الأحدث في الآخر):"]
     if not history:
         lines.append("(ما في محادثة سابقة)")
@@ -866,7 +870,8 @@ def build_turns(history: list, incoming: str, media_note: str = "") -> str:
         lines.append(f"{label}: {text}")
     lines.append("")
     body = incoming or "(ما في كلام مكتوب)"
-    lines.append(f"رسالة جديدة من {ROLE_CUSTOMER}: {body}")
+    who = ROLE_CUSTOMER + (f" (اسمه: {sender_name})" if sender_name else "")
+    lines.append(f"رسالة جديدة من {who}: {body}")
     if media_note:
         lines.append(f"مرفق مع الرسالة: {media_note}")
     lines.append("")
@@ -1009,9 +1014,10 @@ def generate_reply(
     incoming: str,
     media: Optional[dict] = None,
     stickers: Optional[list] = None,
+    sender_name: str = "",
 ) -> Optional[str]:
     media = media or {}
-    turns = build_turns(history, incoming, media.get("note", ""))
+    turns = build_turns(history, incoming, media.get("note", ""), sender_name)
     system = build_system_prompt(stickers or [])
     models = model_chain(cfg)
     providers = []
@@ -2079,7 +2085,8 @@ async def maybe_reply(update: Update, context: ContextTypes.DEFAULT_TYPE, messag
     )
 
     await show_typing(context, message)
-    reply = generate_reply(cfg, history, text, media, stickers)
+    sender_name = (getattr(sender, "first_name", "") or "").strip()
+    reply = generate_reply(cfg, history, text, media, stickers, sender_name)
     if not reply:
         LOG.error("ما قدرنا نولّد رد للرسالة %s", message.message_id)
         return
@@ -2722,7 +2729,7 @@ def main() -> None:
         store.count_stickers("groups"),
     )
     LOG.info(
-        "النسخة: panel+packs+fav-9 | owner_ids=%s | فلتر العمر=%ss | سلسلة النماذج=%s",
+        "النسخة: panel+packs+fav-10 | owner_ids=%s | فلتر العمر=%ss | سلسلة النماذج=%s",
         sorted(cfg.owner_ids),
         cfg.max_message_age_seconds,
         model_chain(cfg),

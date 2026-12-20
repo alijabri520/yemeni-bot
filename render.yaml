@@ -1,0 +1,26 @@
+# خطة بديلة: Render (خدمة ويب مجانية + بينجر خارجي).
+# Render يوفّر PORT بنفسه؛ البوت يشغّل سيرفر صحة على نفس المنفذ.
+services:
+  - type: web
+    name: yemeni-bot
+    runtime: docker
+    plan: free
+    region: frankfurt
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /healthz
+    autoDeploy: false
+    envVars:
+      - key: TELEGRAM_BOT_TOKEN
+        sync: false          # يُدخل من لوحة Render، لا يُكتب في الملف
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: GEMINI_MODEL
+        value: gemini-3.5-flash
+      - key: OWNER_USER_IDS
+        value: ""
+      - key: ENABLE_HEALTH_SERVER
+        value: "true"
+      - key: DB_PATH
+        value: /tmp/bot.db   # Render المجاني بلا قرص دائم: الحالة تُفقد عند كل إعادة نشر
+      - key: LOG_LEVEL
+        value: INFO

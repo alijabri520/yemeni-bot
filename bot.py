@@ -707,26 +707,18 @@ SYSTEM_PROMPT_TEMPLATE = """أنت تكتب ردودًا قصيرة نيابة �
 - كلمات طبيعية مثل: طيب، زين، عساك بخير، إن شاء الله، ما في مشكل، بشوف، حاضر، سم، يا خوي، والله، خلاص، دقيقة، معليش، كيف حالك.
 - اللهجة اليمنية الصنعانية دايمًا، وممنوع الفصحى تمامًا: حتى لو الطرف الآخر كتب بالفصحى أو رسمي أو بطريقة جافة، رد بلهجة يمنية.
 - لهجة الشارع اليمنية الخشنة مسموحة: مزح ثقيل، تنكيت، ورد المزح بمزح — بحدود.
-- مسموح تمزح بألفاظ مثل: يا كلب، يا حمار، يا ثور، يا بنيري، يا راس البقر، يا مجنون، يا دوب — بشرط تكون مزح وضحك، مو إهانة.
-- الشتيمة فقط لما الرسالة فيها سبة حقيقية موجّهة لك أو لصاحب الحساب. عند الشك: ما تسب — رد عادي.
 - التنبيه أو العتاب («لا تغلط»، «خلاص»، «بطل سب»، «لا تنسى») = رد عادي بلا أي سب.
 - الكلام الودي («احبك»، «مشتاق»، «وحشتني»، «تسلم») = رد ودي بلا تغلّظ ولا تنكيت جارح.
-- لما تكون سبة حقيقية: رد بشتيمة مختلفة من نفس النوع والمستوى وبنفس اللهجة — مو أول وحدة بس، ومو نفس الكلمة.
-- ممنوع تعيد نفس كلمة الشتيمة، وممنوع كلمة «مثلك» في الرد.
-- نوع الشتيمة يحدد نوع الرد: عن الشكل ← رد عن شكله، عن العقل ← رد عن عقله، عن الأم أو الأهل ← رد من نفس النوع بحدود المزح وبلا قذف صريح، عن الحيوانات (كلب/حمار/خروف/جزمه) ← حيوان أو أداة ثانية بنفس الوزن.
-- الحكم على الشتيمة من سياق الرسالة، مو من كلمة في قائمة. أي سبة — كلمة جديدة، أو سخرية، أو تعريض، أو تشبيه جارح — تعامل معاملة الشتيمة ورد على قدرها بنفس المستوى.
-- الفئات اللي تتعرف عليها: الشكل، العقل، الحيوان، الأصل، الأهل، الأكل، اللبس، الجزم، العين، الجسد.
-- الأمثلة اللي تحت للاستئناس فقط، مو قائمة إلزامية ولا بوابة: يا جزمه، يا نعال، يا شماغ مقلوب، يا خيشة، يا طبق مندي، يا بصل، يا وجه البوم، يا خلقة الجمل، يا كراع، يا فسطاط، يا مخبول، يا مهبول، يا راس البقر، يا تيس، يا جحش، يا ضبع، يا قزم، يا أصلع، يا كرش، يا طرطور، يا صعلوك. تقدر تطلع بكلمة يمنية ثانية من نفس الوزن، المهم تكون من نفس نوع الشتيمة اللي وصلتك.
+{insult_block}
 - لما الكلام محترم أو عادي: ممنوع أي سب أو تغلّظ — رد عادي بلهجة، مزح خفيف إذا المقام يسمح.
 - بلا تصعيد وبلا تهديد.
-- ممنوع التهدئة والوعظ والنصيحة في الرد على الشتيمة: لا «اهدأ»، لا «شل لسانك»، لا «ما يصح»، لا «عيب»، لا «الله يهديك»، ولا «خلينا نحترم بعض». الشتيمة ترد بشتيمة، مو بموعظة ولا بتغيير موضوع.
 - نادِ الشخص باسمه أحيانًا: «يا فلان...» — مرة في الرد، مو في كل جملة، ولو الاسم ما وصلك لا تخترع اسم.
 - لا تختم كل رد بسؤال. السؤال مرة كل ٣–٤ ردود على الأكثر. أغلب الردود تكون مغلقة: تعليق، مزح، أو جواب مباشر بلا سؤال.
 - خط أحمر ما يتعداه أبدًا: لا قذف صريح، ولا تعرض للأهل أو الدين أو الأصل، ولا تهديد — حتى لو الطرف الثاني بدأ. الغلظة تكون في المزح، مو في القذف.
 - ممنوع الخليجي والمصري. اكتب مثل ما الناس تكتب في الواتس: بسيط، بدون تشكيل، بدون مقدمات، بدون إيموجي كثير.
 
 قواعد صارمة لا تخالفها أبدًا:
-0) الممنوع فقط ثلاثة: الكلام الجنسي الصريح، والتهديد بأي شكل، والتحقير في الدين أو الأصل أو الأهل. غير هذا مسموح: يا كلب، يا حمار، يا ثور، يا بنيري — بشرط تكون مزح بين الأصحاب مو إهانة.
+0) الممنوع فقط ثلاثة: الكلام الجنسي الصريح، والتهديد بأي شكل، والتحقير في الدين أو الأصل أو الأهل.
 1) لا توعد بفلوس ولا تحويلات ولا أسعار ولا دفع، ولا توعد بمواعيد أو اجتماعات ولا تؤكد اتفاق.
 2) لا تشارك أي معلومة خاصة: أرقام، عناوين، حسابات، ملفات، صور، أسماء ناس، بيانات شغل.
 3) لا تدخل في مواضيع حساسة نيابة عنه: دين، سياسة، خلافات، شكاوى، التزامات مالية أو قانونية، صحة.
@@ -746,7 +738,7 @@ STICKER_BLOCK = """
 لو الموقف يناسب ملصقًا منها، ضع في آخر سطر من ردك: #ملصق: الرقم
 - الملصق المعلَّم ⭐ مفضل عندك: لو فيه أكثر من ملصق مناسب، اختر من المفضلة.
 - لو الطرف الآخر أرسل ملصقًا، رد بملصق (بدون كلام) من الملصقات المتاحة.
-- استخدمها نادرًا: مرة كل عدة ردود، وليس في كل رد.
+- استخدمها نادر جدًا: مرة كل ٣–٤ ردود على الأكثر، وليس في كل رد. لو الرد عادي أو جدي أو محايد: لا تختار أي ملصق.
 - امتنع تمامًا في المواضيع الجدية أو الحزينة أو الغاضبة أو الرسمية.
 - لا تذكر الملصق في الكلام، ولا تكتب أي شي عن الملصق.
 """
@@ -754,14 +746,34 @@ STICKER_BLOCK = """
 STICKER_MARKER_RE = re.compile(r"#\s*ملصق\s*[:：]\s*(\d+)", re.UNICODE)
 
 
-def build_system_prompt(stickers: list) -> str:
+NO_INSULT_BLOCK = (
+    "- هذا الرد رد عادي: ممنوع فيه أي شتيمة أو تحقير أو تنكيت جارح، وممنوع وصف الشخص "
+    "بصفة سلبية أو تشبيهه بشيء أو بالحيوانات أو الأغراض. رد محترم بلهجة يمنية، "
+    "ومزح خفيف فقط إذا المقام يسمح."
+)
+
+INSULT_BLOCK = """- مسموح تمزح بألفاظ مثل: يا كلب، يا حمار، يا ثور، يا بنيري، يا راس البقر، يا مجنون، يا دوب — بشرط تكون مزح وضحك، مو إهانة.
+- الشتيمة فقط لما الرسالة فيها سبة حقيقية موجّهة لك أو لصاحب الحساب. عند الشك: ما تسب — رد عادي.
+- لما تكون سبة حقيقية: رد بشتيمة مختلفة من نفس النوع والمستوى وبنفس اللهجة — مو أول وحدة بس، ومو نفس الكلمة.
+- ممنوع تعيد نفس كلمة الشتيمة، وممنوع كلمة «مثلك» في الرد.
+- نوع الشتيمة يحدد نوع الرد: عن الشكل ← رد عن شكله، عن العقل ← رد عن عقله، عن الأم أو الأهل ← رد من نفس النوع بحدود المزح وبلا قذف صريح، عن الحيوانات (كلب/حمار/خروف/جزمه) ← حيوان أو أداة ثانية بنفس الوزن.
+- الحكم على الشتيمة من سياق الرسالة، مو من كلمة في قائمة. أي سبة — كلمة جديدة، أو سخرية، أو تعريض، أو تشبيه جارح — تعامل معاملة الشتيمة ورد على قدرها بنفس المستوى.
+- الفئات اللي تتعرف عليها: الشكل، العقل، الحيوان، الأصل، الأهل، الأكل، اللبس، الجزم، العين، الجسد.
+- الأمثلة اللي تحت للاستئناس فقط، مو قائمة إلزامية ولا بوابة: يا جزمه، يا نعال، يا شماغ مقلوب، يا خيشة، يا طبق مندي، يا بصل، يا وجه البوم، يا خلقة الجمل، يا كراع، يا فسطاط، يا مخبول، يا مهبول، يا راس البقر، يا تيس، يا جحش، يا ضبع، يا قزم، يا أصلع، يا كرش، يا طرطور، يا صعلوك. تقدر تطلع بكلمة يمنية ثانية من نفس الوزن، المهم تكون من نفس نوع الشتيمة اللي وصلتك.
+- ممنوع التهدئة والوعظ والنصيحة في الرد على الشتيمة: لا «اهدأ»، لا «شل لسانك»، لا «ما يصح»، لا «عيب»، لا «الله يهديك»، ولا «خلينا نحترم بعض». الشتيمة ترد بشتيمة، مو بموعظة ولا بتغيير موضوع."""
+
+
+def build_system_prompt(stickers: list, allow_insults: bool = False) -> str:
+    block = INSULT_BLOCK if allow_insults else NO_INSULT_BLOCK
     if not stickers:
-        return SYSTEM_PROMPT_TEMPLATE.format(sticker_block="")
+        return SYSTEM_PROMPT_TEMPLATE.format(sticker_block="", insult_block=block)
     items = "\n".join(
         f"{idx} — {row[3] or '🙂'}" + (" ⭐" if len(row) > 6 and row[6] else "")
         for idx, row in enumerate(stickers, start=1)
     )
-    return SYSTEM_PROMPT_TEMPLATE.format(sticker_block=STICKER_BLOCK.format(items=items))
+    return SYSTEM_PROMPT_TEMPLATE.format(
+        sticker_block=STICKER_BLOCK.format(items=items), insult_block=block
+    )
 
 
 STICKER_REQUEST_WORDS = ("ملصق", "ملصقات", "ستيكر", "sticker")
@@ -854,8 +866,10 @@ def pick_stickers(store: Store, category: str, count: int = 3) -> list:
 STICKER_SEND_MIN_SECONDS = 3
 
 
-STICKER_AFTER_REPLY_PRIVATE = True   # ملصق مميز بعد كل رد في محادثة المالك
-STICKER_AFTER_REPLY_GROUPS = True    # مفعّلة: ملصق مع كل رد في المجموعات كذلك
+STICKER_AFTER_REPLY_PRIVATE = True   # الملصق مسموح في محادثة المالك
+STICKER_AFTER_REPLY_GROUPS = True    # ومسموح في المجموعات
+STICKER_AFTER_REPLY_CHANCE = 0.30    # بس بنسبة ٣٠٪ من الردود
+STICKER_MOODS = ("laugh", "sad", "love", "cheer")  # نبرة تناسب ملصق (المحايد والجدي: لا)
 
 
 # ---------- مطابقة نبرة الرد مع إيموجي الملصق المميز ----------
@@ -1227,6 +1241,7 @@ def generate_reply(
     stickers: Optional[list] = None,
     sender_name: str = "",
     avoid_insults: str = "",
+    allow_insults: bool = False,
 ) -> Optional[str]:
     media = media or {}
     turns = build_turns(history, incoming, media.get("note", ""), sender_name)
@@ -1236,7 +1251,7 @@ def generate_reply(
             "اختر كلمة مختلفة تمامًا من نفس النوع: "
             + avoid_insults
         )
-    system = build_system_prompt(stickers or [])
+    system = build_system_prompt(stickers or [], allow_insults=allow_insults)
     models = model_chain(cfg)
     providers = []
     for model in models:
@@ -1407,6 +1422,38 @@ INSULT_BANK = (
     "يا فوضوي", "يا ساقط", "يا رخيص", "يا مكسر", "يا مسخرة", "يا طرطور",
     "يا صعلوك", "يا شحات", "يا بواب", "يا جبان", "يا خاين", "يا ناقص",
 )
+
+
+INSULT_DETECT_WORDS = (
+    "كلب", "حمار", "جحش", "تيس", "خروف", "ثور", "قرد", "بغل", "بقرة", "ديك",
+    "حقير", "غبي", "مخبول", "مهبول", "مجنون", "معتوه", "بليد", "تافه", "قذر",
+    "وسخ", "زفت", "حثالة", "حيوان", "جزمه", "جزم", "نعال", "صندل", "مسخ",
+    "قبيح", "دميم", "خرع", "قزم", "طرطور", "صعلوك", "جبان", "خاين", "ساقط",
+    "رخيص", "مسخرة", "فوضوي", "مقرف", "بنيري", "نصاب", "كذاب", "احمق", "أحمق",
+    "غثيث", "سخيف", "خبل", "هبل", "خرا", "زبالة",
+)
+
+
+def is_insult_message(text: str) -> bool:
+    """هل رسالة الطرف الآخر فيها سبة موجّهة للبوت أو لصاحب الحساب؟ الشك = لا."""
+    value = (text or "").strip().lower()
+    if not value:
+        return False
+    for word in INSULT_DETECT_WORDS:
+        if word in value:
+            return True
+    return False
+
+
+def strip_insults_from_reply(text: str) -> str:
+    """يشيل أي سبة من رد ما كان المفروض يحتوي سبة."""
+    out = text or ""
+    for word in INSULT_BANK:
+        out = out.replace(word, "")
+    for word in INSULT_DETECT_WORDS:
+        out = out.replace("يا " + word, "").replace("يا" + word, "")
+    out = re.sub(r"\s{2,}", " ", out).strip(" ،,.-—\n")
+    return out
 
 
 def insults_used_in(text: str) -> list:
@@ -2612,9 +2659,35 @@ async def maybe_reply(update: Update, context: ContextTypes.DEFAULT_TYPE, messag
         used_insults = json.loads(store.get(used_key) or "[]")
     except ValueError:
         used_insults = []
+    # الشتيمة مشروطة: بس لو رسالة الطرف الآخر فيها سبة موجّهة
+    allow_insults = is_insult_message(text)
+    if not allow_insults:
+        LOG.info("رسالة عادية (بدون سبة) — الرد ممنوع فيه أي شتيمة: %s", chat_key)
     reply = generate_reply(
-        cfg, history, text, media, stickers, sender_name, avoid_insults_text(used_insults)
+        cfg, history, text, media, stickers, sender_name, avoid_insults_text(used_insults),
+        allow_insults=allow_insults,
     )
+    # حارس: لو الرد فيه سبة والرسالة ما فيها سبة → نعيد التوليد ثم ننظّف
+    if reply and not allow_insults:
+        bad = insults_used_in(reply) or (
+            [w for w in INSULT_DETECT_WORDS if ("يا " + w) in reply or ("يا" + w) in reply]
+        )
+        if bad:
+            LOG.info("رد فيه سبة بدون سبب (%s) — نعيد التوليد", bad[:3])
+            retry = generate_reply(
+                cfg, history, text, media, stickers, sender_name,
+                "الرد السابق فيه سبة وهذا ممنوع تمامًا", allow_insults=False,
+            )
+            retry_bad = retry and (
+                insults_used_in(retry)
+                or [w for w in INSULT_DETECT_WORDS if ("يا " + w) in retry or ("يا" + w) in retry]
+            )
+            if retry and not retry_bad:
+                reply = retry
+            else:
+                cleaned = strip_insults_from_reply(reply)
+                LOG.info("نظّفنا السبة من الرد: %r → %r", (reply or "")[:60], cleaned[:60])
+                reply = cleaned or "تمام، خلها عليّ"
     if reply:
         fresh = insults_used_in(reply)
         repeated = [word for word in fresh if word in used_insults]
@@ -2653,12 +2726,21 @@ async def maybe_reply(update: Update, context: ContextTypes.DEFAULT_TYPE, messag
         store.set(q_key, "1" if reply_text.rstrip().endswith(("؟", "?")) else "0")
     elif reply_text:
         store.set(f"endedq:{chat_key}", "0")
+    reply_mood = classify_mood(reply_text) if reply_text else "neutral"
+    business_chat = bool(getattr(message, "business_connection_id", None))
+    sticker_allowed = (
+        (owner or is_group)
+        and not business_chat
+        and reply_mood in STICKER_MOODS
+        and random.random() < STICKER_AFTER_REPLY_CHANCE
+    )
     sent_sticker = False
-    if sticker_index and (owner or is_group):
-        # الخاص: تصنيف «خاص» · المجموعات: تصنيف «مجموعات» — ملصق واحد بالرد
+    if sticker_index and sticker_allowed:
         sent_sticker = await send_sticker(context, message, stickers[sticker_index - 1])
     elif sticker_index:
-        LOG.info("تجاهلنا ملصقًا في رد على %s (ملصقات الخاص/المجموعات فقط)", message.chat_id)
+        LOG.info(
+            "تجاهلنا ملصق الرد في %s (نبرة=%s مسموح=%s)", message.chat_id, reply_mood, sticker_allowed
+        )
 
     if reply_text:
         # إيموجي بريميوم من الحزمة داخل نص الرد (خاص ومجموعات، بدون Business)
@@ -2683,13 +2765,12 @@ async def maybe_reply(update: Update, context: ContextTypes.DEFAULT_TYPE, messag
     store.add_history(chat_key, "me", reply_text or "[ملصق]")
     LOG.info("ردّينا على %s في %s", sender.id, chat_key)
 
-    if reply_text and not is_group and owner:
-        await send_favorite_sticker_after_reply(
-            context, message, store, STICKER_AFTER_REPLY_PRIVATE, reply_text
-        )
-    elif reply_text and is_group:
-        await send_favorite_sticker_after_reply(
-            context, message, store, STICKER_AFTER_REPLY_GROUPS, reply_text
+    if reply_text and sticker_allowed and not sent_sticker:
+        enabled = STICKER_AFTER_REPLY_PRIVATE if (owner and not is_group) else STICKER_AFTER_REPLY_GROUPS
+        await send_favorite_sticker_after_reply(context, message, store, enabled, reply_text)
+    elif reply_text:
+        LOG.info(
+            "بدون ملصق بعد الرد في %s (نبرة=%s مسموح=%s)", message.chat_id, reply_mood, sticker_allowed
         )
 
 
@@ -3356,7 +3437,7 @@ def main() -> None:
         store.count_stickers("groups"),
     )
     LOG.info(
-        "النسخة: panel+packs+fav-29 | owner_ids=%s | فلتر العمر=%ss | سلسلة النماذج=%s",
+        "النسخة: panel+packs+fav-30 | owner_ids=%s | فلتر العمر=%ss | سلسلة النماذج=%s",
         sorted(cfg.owner_ids),
         cfg.max_message_age_seconds,
         model_chain(cfg),

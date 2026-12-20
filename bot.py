@@ -94,6 +94,10 @@ class Config:
     log_level: str
     enable_health_server: bool
     port: int
+    github_token: str
+    github_repo: str
+    github_branch: str
+    github_state_path: str
 
     @classmethod
     def load(cls) -> "Config":
@@ -122,6 +126,10 @@ class Config:
             http_timeout=max(5, _env_int("HTTP_TIMEOUT", 12)),
             temperature=_env_float("TEMPERATURE", 0.85),
             log_level=_env_str("LOG_LEVEL", "INFO").upper(),
+            github_token=_env_str("GITHUB_TOKEN"),
+            github_repo=_env_str("GITHUB_REPO", "alijabri520/yemeni-bot"),
+            github_branch=_env_str("GITHUB_BRANCH", "main"),
+            github_state_path=_env_str("GITHUB_STATE_PATH", "state.json"),
             enable_health_server=_env_bool("ENABLE_HEALTH_SERVER", True),
             port=_env_int("PORT", 8080),
         )
@@ -189,6 +197,7 @@ class Store:
             os.makedirs(directory, exist_ok=True)
         self._lock = threading.Lock()
         self._conn = sqlite3.connect(path, check_same_thread=False)
+        self.on_change = None  # callback بعد أي تغيير يستحق الحفظ
         with self._lock, self._conn:
             self._conn.executescript(SCHEMA)
             columns = {row[1] for row in self._conn.execute("PRAGMA table_info(stickers)")}
@@ -202,6 +211,14 @@ class Store:
                 self._conn.execute(
                     "ALTER TABLE stickers ADD COLUMN favorite INTEGER DEFAULT 0"
                 )
+
+    def _notify(self) -> None:
+        callback = self.on_change
+        if callback is not None:
+            try:
+                callback()
+            except Exception as exc:  # noqa: BLE001
+                LOG.warning("تعذر تنبيه الحفظ: %s", exc)
 
     # --- الحالة ---
     def get(self, key: str, default: str = "") -> str:
@@ -222,6 +239,7 @@ class Store:
 
     def set_away(self, value: bool) -> None:
         self.set("away", "1" if value else "0")
+        self._notify()
 
     # --- تاريخ المحادثة ---
     def add_history(self, chat_id: str, role: str, text: str) -> None:
@@ -326,7 +344,9 @@ class Store:
                     category if category in STICKER_CATEGORIES else DEFAULT_STICKER_CATEGORY,
                 ),
             )
-            return int(cur.lastrowid)
+            new_id = int(cur.lastrowid)
+        self._notify()
+        return new_id
 
     def list_stickers(self, limit: Optional[int] = None, category: Optional[str] = None) -> list:
         sql = (
@@ -431,7 +451,8 @@ class Store:
             self._conn.execute(
                 "UPDATE stickers SET favorite = ? WHERE id = ?", (new_value, sticker_id)
             )
-            return new_value
+        self._notify()
+        return new_value
 
     def favorites(self, category: Optional[str] = None) -> list:
         rows = self.list_stickers(category=category)
@@ -443,14 +464,20 @@ class Store:
     def delete_sticker_by_id(self, sticker_id: int) -> bool:
         with self._lock, self._conn:
             cur = self._conn.execute("DELETE FROM stickers WHERE id = ?", (sticker_id,))
-            return cur.rowcount > 0
+            removed = cur.rowcount > 0
+        if removed:
+            self._notify()
+        return removed
 
     def delete_stickers_by_set(self, set_name: str) -> int:
         with self._lock, self._conn:
             cur = self._conn.execute(
                 "DELETE FROM stickers WHERE set_name = ? COLLATE NOCASE", (set_name,)
             )
-            return int(cur.rowcount or 0)
+            removed = int(cur.rowcount or 0)
+        if removed:
+            self._notify()
+        return removed
 
     def count_by_category(self) -> dict:
         with self._lock:
@@ -474,7 +501,66 @@ class Store:
     def delete_all_stickers(self) -> int:
         with self._lock, self._conn:
             cur = self._conn.execute("DELETE FROM stickers")
-            return int(cur.rowcount or 0)
+            removed = int(cur.rowcount or 0)
+        if removed:
+            self._notify()
+        return removed
+
+    def export_state(self) -> dict:
+        rows = self.list_stickers()
+        return {
+            "version": 1,
+            "saved_at": int(time.time()),
+            "away": self.is_away(),
+            "stickers": [
+                {
+                    "file_id": row[1],
+                    "unique_file_id": row[2],
+                    "emoji": row[3] or "",
+                    "set_name": row[4] or "",
+                    "category": (row[5] if len(row) > 5 else "") or DEFAULT_STICKER_CATEGORY,
+                    "favorite": int(row[6]) if len(row) > 6 else 0,
+                }
+                for row in rows
+            ],
+        }
+
+    def import_state(self, state: dict) -> int:
+        """يرجّع عدد الملصقات اللي انضافت (يتخطى الموجود)."""
+        if not isinstance(state, dict):
+            return 0
+        if "away" in state:
+            self.set("away", "1" if state.get("away") else "0")
+        added = 0
+        for item in state.get("stickers") or []:
+            if not isinstance(item, dict):
+                continue
+            file_id = item.get("file_id")
+            unique_id = item.get("unique_file_id")
+            if not file_id:
+                continue
+            if self.sticker_by_file(file_id, unique_id) is not None:
+                continue
+            category = item.get("category") or DEFAULT_STICKER_CATEGORY
+            if category not in STICKER_CATEGORIES:
+                category = DEFAULT_STICKER_CATEGORY
+            with self._lock, self._conn:
+                self._conn.execute(
+                    "INSERT INTO stickers(file_id, unique_file_id, emoji, added_by, ts, "
+                    "set_name, category, favorite) VALUES(?, ?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        file_id,
+                        unique_id,
+                        item.get("emoji") or "",
+                        "state",
+                        int(time.time()),
+                        item.get("set_name") or "",
+                        category,
+                        1 if item.get("favorite") else 0,
+                    ),
+                )
+            added += 1
+        return added
 
     def owner_from_connection(self, connection_id: str) -> Optional[int]:
         with self._lock:
@@ -1740,6 +1826,147 @@ async def maybe_reply(update: Update, context: ContextTypes.DEFAULT_TYPE, messag
     LOG.info("ردّينا على %s في %s", sender.id, chat_key)
 
 
+class StateSync:
+    """يحفظ حالة البوت في ملف داخل ريبو GitHub ويقرأها عند الإقلاع."""
+
+    def __init__(self, cfg: Config, store: Store) -> None:
+        self.cfg = cfg
+        self.store = store
+        self._sha: Optional[str] = None
+        self._dirty = threading.Event()
+        self._lock = threading.Lock()
+        self._stop = False
+        self._thread: Optional[threading.Thread] = None
+
+    @property
+    def enabled(self) -> bool:
+        return bool(self.cfg.github_token and self.cfg.github_repo)
+
+    def _headers(self) -> dict:
+        return {
+            "Authorization": f"Bearer {self.cfg.github_token}",
+            "Accept": "application/vnd.github+json",
+            "X-GitHub-Api-Version": "2022-11-28",
+        }
+
+    def _url(self) -> str:
+        return (
+            f"https://api.github.com/repos/{self.cfg.github_repo}"
+            f"/contents/{self.cfg.github_state_path}"
+        )
+
+    def load(self) -> bool:
+        if not self.enabled:
+            LOG.warning(
+                "الحفظ الدائم معطّل: GITHUB_TOKEN أو GITHUB_REPO غير مضبوط "
+                "(الملصقات بتنمسح مع كل نشر)"
+            )
+            return False
+        try:
+            resp = requests.get(
+                self._url(),
+                headers=self._headers(),
+                params={"ref": self.cfg.github_branch},
+                timeout=self.cfg.http_timeout,
+            )
+            if resp.status_code == 404:
+                LOG.info("ما فيه ملف حالة في الريبو بعد (%s)", self.cfg.github_state_path)
+                return False
+            resp.raise_for_status()
+            payload = resp.json()
+            self._sha = payload.get("sha")
+            raw = base64.b64decode(payload.get("content") or "").decode("utf-8")
+            state = json.loads(raw)
+            added = self.store.import_state(state)
+            LOG.info(
+                "استعدنا الحالة من GitHub: انضاف %s ملصق (المجموع %s) | وضع الغياب: %s",
+                added,
+                self.store.count_stickers(),
+                "مفعّل" if self.store.is_away() else "موقوف",
+            )
+            return True
+        except Exception as exc:  # noqa: BLE001
+            LOG.error("تعذر قراءة الحالة من GitHub: %s", exc)
+            return False
+
+    def mark_dirty(self) -> None:
+        if self.enabled:
+            self._dirty.set()
+
+    def start(self) -> None:
+        if not self.enabled:
+            return
+        self.store.on_change = self.mark_dirty
+        self._thread = threading.Thread(target=self._loop, name="state-sync", daemon=True)
+        self._thread.start()
+
+    def _loop(self) -> None:
+        while not self._stop:
+            if not self._dirty.wait(timeout=30):
+                continue
+            time.sleep(1.5)  # نجمع أكثر من تغيير في حفظ واحد
+            self._dirty.clear()
+            self.save()
+
+    def save(self) -> bool:
+        if not self.enabled:
+            return False
+        with self._lock:
+            try:
+                state = self.store.export_state()
+                body = {
+                    "message": f"state: {len(state['stickers'])} ملصق",
+                    "content": base64.b64encode(
+                        json.dumps(state, ensure_ascii=False).encode("utf-8")
+                    ).decode("ascii"),
+                    "branch": self.cfg.github_branch,
+                }
+                if self._sha:
+                    body["sha"] = self._sha
+                resp = requests.put(
+                    self._url(), headers=self._headers(), json=body, timeout=self.cfg.http_timeout
+                )
+                if resp.status_code in (409, 422):
+                    self._refresh_sha()
+                    if self._sha:
+                        body["sha"] = self._sha
+                    resp = requests.put(
+                        self._url(),
+                        headers=self._headers(),
+                        json=body,
+                        timeout=self.cfg.http_timeout,
+                    )
+                resp.raise_for_status()
+                self._sha = (resp.json().get("content") or {}).get("sha") or self._sha
+                LOG.info(
+                    "حفظنا الحالة في GitHub: %s ملصق (خاص %s · مجموعات %s · مميزة %s)",
+                    len(state["stickers"]),
+                    self.store.count_stickers("private"),
+                    self.store.count_stickers("groups"),
+                    self.store.count_favorites(),
+                )
+                return True
+            except Exception as exc:  # noqa: BLE001
+                LOG.error("فشل حفظ الحالة في GitHub: %s", exc)
+                return False
+
+    def _refresh_sha(self) -> None:
+        try:
+            resp = requests.get(
+                self._url(),
+                headers=self._headers(),
+                params={"ref": self.cfg.github_branch},
+                timeout=self.cfg.http_timeout,
+            )
+            if resp.status_code == 200:
+                self._sha = resp.json().get("sha")
+            else:
+                self._sha = None
+        except Exception as exc:  # noqa: BLE001
+            LOG.warning("تعذر تحديث sha ملف الحالة: %s", exc)
+            self._sha = None
+
+
 # ---------------------------------------------------------------------------
 # المعالجات
 # ---------------------------------------------------------------------------
@@ -2056,11 +2283,20 @@ def main() -> None:
         cfg.openrouter_model if cfg.openrouter_api_key else "غير مضبوط",
     )
 
+    sync = StateSync(cfg, store)
+    sync.load()
+    sync.start()
+    LOG.info(
+        "الحفظ الدائم: %s",
+        "مفعّل (ريبو GitHub)" if sync.enabled else "معطّل (كل نشر يمسح الملصقات)",
+    )
+
     application: Application = (
         Application.builder().token(cfg.token).post_init(post_init).build()
     )
     application.bot_data["cfg"] = cfg
     application.bot_data["store"] = store
+    application.bot_data["sync"] = sync
 
     application.add_handler(BusinessConnectionHandler(on_business_connection))
     # رسائل Telegram Business توصل كتحديث business_message

@@ -814,28 +814,102 @@ STICKER_AFTER_REPLY_PRIVATE = True   # ملصق مميز بعد كل رد في �
 STICKER_AFTER_REPLY_GROUPS = True    # مفعّلة: ملصق مع كل رد في المجموعات كذلك
 
 
-def pick_favorite_sticker(store: Store, chat_id) -> Optional[tuple]:
-    """ملصق عشوائي من المميزة، وما يكرر نفسه مرتين ورا بعض."""
+# ---------- مطابقة نبرة الرد مع إيموجي الملصق المميز ----------
+MOOD_EMOJI_CHARS = {
+    "laugh": "😂😆😄😁🤣😅😹😜😝🤪🙈",
+    "sad": "😢😭🥺😔😞💔😿🙁☹😥😓",
+    "angry": "😡🤬😠👊💢😤🗯",
+    "cheer": "💪🔥👏👍🙌✨⭐🌟✅🎯🚀",
+    "love": "❤🩷💕💖💗💓💞😍🥰😘🤍🖤💜💙💚🧡💛",
+    "neutral": "😐🙂😎🤔😶🫡👌",
+}
+
+MOOD_KEYWORDS = {
+    "laugh": ("ههه", "ضحك", "نكت", "مزح", "امزح", "أمزح", "هبال", "قهقه", "فرفش",
+              "كوميدي", "تضحكني", "haha", "lol", "😂", "🤣", "😆"),
+    "sad": ("حزين", "حزن", "زعل", "تعبان", "متع", "صعب", "الله يعين", "آسف", "اسف",
+            "أتفهم", "اتفهم", "معك", "الله يرحم", "فقدت", "وحيد", "مكسور", "ضايق",
+            "🥺", "😢", "😭", "💔", "😔"),
+    "angry": ("غاضب", "غضب", "وقح", "قلة أدب", "قله ادب", "ممنوع", "ما يجوز", "عيب",
+              "توقف", "أوقف", "اوقف", "مو مسموح", "مرفوض", "شد", "🤬", "😡", "😠"),
+    "cheer": ("شد حيلك", "يلا", "بالتوفيق", "تقدر", "قوي", "استمر", "ممتاز", "أحسنت",
+              "احسنت", "برافو", "كفو", "عاش", "👏", "💪", "🔥"),
+    "love": ("حبيبي", "حبيب", "أحبك", "احبك", "حب", "عزيز", "قلبي", "غالي", "شكرا",
+             "شكرًا", "❤", "💕", "😍", "🥰"),
+}
+
+_MOOD_CHAR_TO_MOOD = {}
+for _mood, _chars in MOOD_EMOJI_CHARS.items():
+    for _ch in _chars:
+        _MOOD_CHAR_TO_MOOD[_ch] = _mood
+
+
+def mood_of_emoji(emoji: str) -> str:
+    """يصنّف إيموجي الملصق إلى نبرة (laugh/sad/angry/cheer/love/neutral/unknown)."""
+    if not emoji:
+        return "unknown"
+    clean = emoji.replace("\ufe0f", "").replace("\ufe0e", "").replace("\u200d", "")
+    for ch in clean:
+        mood = _MOOD_CHAR_TO_MOOD.get(ch)
+        if mood:
+            return mood
+    return "unknown"
+
+
+def classify_mood(text: str) -> str:
+    """يصنّف نبرة الرد بالكلمات المفتاحية والإيموجي — بدون أي نداء موديل."""
+    if not text:
+        return "neutral"
+    lowered = text.lower()
+    scores = {}
+    for mood, words in MOOD_KEYWORDS.items():
+        hits = 0
+        for word in words:
+            if word and word in lowered:
+                hits += 1
+        if hits:
+            scores[mood] = hits
+    if not scores:
+        return "neutral"
+    order = ["laugh", "sad", "angry", "cheer", "love"]
+    return max(order, key=lambda m: (scores.get(m, 0), -order.index(m)))
+
+
+def pick_favorite_sticker(store: Store, chat_id, mood: Optional[str] = None) -> Optional[tuple]:
+    """ملصق مميز يناسب نبرة الرد، وما يكرر نفسه مرتين ورا بعض."""
     rows = store.favorites()
     if not rows:
         return None
     key = f"last_sticker:{chat_id}"
     last = store.get(key)
-    pool = [row for row in rows if str(row[0]) != str(last)] or rows
+    # النبرة أولًا: نضيّق لمميزات نفس النبرة، وإلا كل المميزة
+    mood_rows = rows
+    if mood and mood != "neutral":
+        matched = [row for row in rows if mood_of_emoji(row[3]) == mood]
+        if matched:
+            mood_rows = matched
+    elif mood == "neutral":
+        calm = [row for row in rows if mood_of_emoji(row[3]) in ("neutral", "unknown")]
+        if calm:
+            mood_rows = calm
+    # وبعدها نستثني آخر ملصق انرسل، إلا لو ما بقى غيره في نفس النبرة
+    pool = [row for row in mood_rows if str(row[0]) != str(last)] or mood_rows
     row = random.choice(pool)
     store.set(key, str(row[0]))
     return row
 
 
 async def send_favorite_sticker_after_reply(
-    context: ContextTypes.DEFAULT_TYPE, message, store: Store, enabled: bool
+    context: ContextTypes.DEFAULT_TYPE, message, store: Store, enabled: bool,
+    reply_text: str = "",
 ) -> None:
-    """ملصق مميز بعد الرد — ما يأثر على الرد لو فشل."""
+    """ملصق مميز بعد الرد، بنبرة قريبة من الرد — ما يأثر على الرد لو فشل."""
     if not enabled:
         return
     if getattr(message, "business_connection_id", None):
         return
-    row = pick_favorite_sticker(store, message.chat_id)
+    mood = classify_mood(reply_text)
+    row = pick_favorite_sticker(store, message.chat_id, mood)
     if row is None:
         return
     kwargs = {"chat_id": message.chat_id, "sticker": row[1] or row[2]}
@@ -845,7 +919,10 @@ async def send_favorite_sticker_after_reply(
         kwargs["allow_sending_without_reply"] = True
     try:
         await context.bot.send_sticker(**kwargs)
-        LOG.info("ملصق مميز بعد الرد: chat=%s id=%s", message.chat_id, row[0])
+        LOG.info(
+            "ملصق مميز بعد الرد: chat=%s id=%s نبرة=%s إيموجي=%s",
+            message.chat_id, row[0], mood, row[3] or "-",
+        )
     except Exception as exc:  # noqa: BLE001
         LOG.warning("تعذر إرسال الملصق المميز بعد الرد (%s): %s", message.chat_id, exc)
 
@@ -2499,11 +2576,11 @@ async def maybe_reply(update: Update, context: ContextTypes.DEFAULT_TYPE, messag
 
     if reply_text and not is_group and owner:
         await send_favorite_sticker_after_reply(
-            context, message, store, STICKER_AFTER_REPLY_PRIVATE
+            context, message, store, STICKER_AFTER_REPLY_PRIVATE, reply_text
         )
     elif reply_text and is_group:
         await send_favorite_sticker_after_reply(
-            context, message, store, STICKER_AFTER_REPLY_GROUPS
+            context, message, store, STICKER_AFTER_REPLY_GROUPS, reply_text
         )
 
 
@@ -3169,7 +3246,7 @@ def main() -> None:
         store.count_stickers("groups"),
     )
     LOG.info(
-        "النسخة: panel+packs+fav-27 | owner_ids=%s | فلتر العمر=%ss | سلسلة النماذج=%s",
+        "النسخة: panel+packs+fav-28 | owner_ids=%s | فلتر العمر=%ss | سلسلة النماذج=%s",
         sorted(cfg.owner_ids),
         cfg.max_message_age_seconds,
         model_chain(cfg),

@@ -28,11 +28,12 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Optional
 
 import requests
-from telegram import Update
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.constants import ChatAction, ChatType
 from telegram.ext import (
     Application,
     BusinessConnectionHandler,
+    CallbackQueryHandler,
     CommandHandler,
     ContextTypes,
     MessageHandler,
@@ -324,6 +325,19 @@ class Store:
                 )
             else:
                 cur = self._conn.execute("DELETE FROM stickers WHERE file_id = ?", (file_id,))
+            return cur.rowcount > 0
+
+    def sticker_by_id(self, sticker_id: int) -> Optional[tuple]:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT id, file_id, unique_file_id, emoji FROM stickers WHERE id = ?",
+                (sticker_id,),
+            ).fetchone()
+        return row
+
+    def delete_sticker_by_id(self, sticker_id: int) -> bool:
+        with self._lock, self._conn:
+            cur = self._conn.execute("DELETE FROM stickers WHERE id = ?", (sticker_id,))
             return cur.rowcount > 0
 
     def delete_stickers_by_set(self, set_name: str) -> int:
@@ -700,6 +714,120 @@ def message_text(message) -> str:
     return (message.text or message.caption or "").strip()
 
 
+PANEL_PER_PAGE = 8
+
+
+def panel_text(store: Store) -> str:
+    state = "شغّال ✅ — أرد على الناس" if store.is_away() else "موقوف ⏸ — ما أرد على أحد"
+    return (
+        "🎛 لوحة التحكم\n\n"
+        f"وضع الغياب: {state}\n"
+        f"الملصقات المحفوظة: {store.count_stickers()}\n\n"
+        "من الأزرار تحت، أو بالأوامر: /away /back /status /stickers /addsticker /addpack /delsticker"
+    )
+
+
+def panel_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([
+        [
+            InlineKeyboardButton("▶️ تشغيل الردود", callback_data="panel:away"),
+            InlineKeyboardButton("⏸ إيقاف الردود", callback_data="panel:back"),
+        ],
+        [
+            InlineKeyboardButton("📊 الحالة", callback_data="panel:status"),
+            InlineKeyboardButton("🧩 الملصقات", callback_data="panel:stickers"),
+        ],
+        [InlineKeyboardButton("➕ إضافة حزمة", callback_data="panel:addpack")],
+    ])
+
+
+def stickers_text(store: Store, page: int = 0) -> str:
+    total = store.count_stickers()
+    if not total:
+        return (
+            "🧩 ما في ملصقات محفوظة.\n\n"
+            "أرسل /addsticker وبعدها أرسل الملصق، أو رد على ملصق بالأمر."
+        )
+    pages = max(1, (total + PANEL_PER_PAGE - 1) // PANEL_PER_PAGE)
+    page = max(0, min(page, pages - 1))
+    return (
+        f"🧩 ملصقاتك ({total}) — صفحة {page + 1} من {pages}\n\n"
+        "اضغط على زر الملصق يوصلك للمعاينة، و🗑 يحذفه."
+    )
+
+
+def stickers_keyboard(store: Store, page: int = 0) -> InlineKeyboardMarkup:
+    rows = store.list_stickers()
+    total = len(rows)
+    pages = max(1, (total + PANEL_PER_PAGE - 1) // PANEL_PER_PAGE)
+    page = max(0, min(page, pages - 1))
+    chunk = rows[page * PANEL_PER_PAGE:(page + 1) * PANEL_PER_PAGE]
+
+    keyboard = []
+    preview_row = []
+    for offset, row in enumerate(chunk):
+        number = page * PANEL_PER_PAGE + offset + 1
+        preview_row.append(
+            InlineKeyboardButton(f"{number} {row[3] or '🙂'}", callback_data=f"stk:{row[0]}")
+        )
+        if len(preview_row) == 4:
+            keyboard.append(preview_row)
+            preview_row = []
+    if preview_row:
+        keyboard.append(preview_row)
+
+    delete_row = []
+    for offset, row in enumerate(chunk):
+        number = page * PANEL_PER_PAGE + offset + 1
+        delete_row.append(InlineKeyboardButton(f"🗑 {number}", callback_data=f"del:{row[0]}"))
+        if len(delete_row) == 4:
+            keyboard.append(delete_row)
+            delete_row = []
+    if delete_row:
+        keyboard.append(delete_row)
+
+    nav = []
+    if page > 0:
+        nav.append(InlineKeyboardButton("⬅️ السابق", callback_data=f"panel:stickers:{page - 1}"))
+    if page < pages - 1:
+        nav.append(InlineKeyboardButton("التالي ➡️", callback_data=f"panel:stickers:{page + 1}"))
+    if nav:
+        keyboard.append(nav)
+
+    keyboard.append([
+        InlineKeyboardButton("➕ إضافة حزمة", callback_data="panel:addpack"),
+        InlineKeyboardButton("🏠 رجوع", callback_data="panel:home"),
+    ])
+    return InlineKeyboardMarkup(keyboard)
+
+
+async def send_panel(context: ContextTypes.DEFAULT_TYPE, message, store: Store) -> None:
+    kwargs = {
+        "chat_id": message.chat_id,
+        "text": panel_text(store),
+        "reply_markup": panel_keyboard(),
+    }
+    connection_id = getattr(message, "business_connection_id", None)
+    if connection_id:
+        kwargs["business_connection_id"] = connection_id
+    await context.bot.send_message(**kwargs)
+
+
+async def edit_panel(query, store: Store, page: int = 0, view: str = "home") -> None:
+    if view == "stickers":
+        text, markup = stickers_text(store, page), stickers_keyboard(store, page)
+    else:
+        text, markup = panel_text(store), panel_keyboard()
+    try:
+        await query.edit_message_text(text, reply_markup=markup)
+    except Exception as exc:  # noqa: BLE001
+        LOG.debug("تعذر تعديل اللوحة (%s)، نرسل وحدة جديدة", exc)
+        try:
+            await query.message.reply_text(text, reply_markup=markup)
+        except Exception as exc2:  # noqa: BLE001
+            LOG.warning("تعذر إرسال اللوحة: %s", exc2)
+
+
 def sticker_wait_key(user_id: int) -> str:
     return f"sticker_wait:{user_id}"
 
@@ -842,7 +970,27 @@ def sticker_kind(sticker) -> str:
     return "ثابت"
 
 
+def pack_wait_key(user_id: int) -> str:
+    return f"pack_wait:{user_id}"
+
+
+def set_pack_wait(store: Store, user_id: int, active: bool) -> None:
+    store.set(pack_wait_key(user_id), str(int(time.time())) if active else "")
+
+
+def pack_wait_active(store: Store, user_id: int) -> bool:
+    raw = store.get(pack_wait_key(user_id))
+    if not raw:
+        return False
+    try:
+        started = int(raw)
+    except ValueError:
+        return False
+    return time.time() - started <= 300
+
+
 async def import_pack(context: ContextTypes.DEFAULT_TYPE, store: Store, argument: str, added_by: str) -> str:
+    """يستورد حزمة ملصقات كاملة حتى STICKER_LIMIT."""
     name = parse_pack_name(argument)
     if not name:
         return "اكتب اسم الحزمة أو رابطها، مثال: /addpack https://t.me/addstickers/NAME"
@@ -914,6 +1062,10 @@ async def handle_owner_commands(
     word = parts[0].lower().split("@")[0] if parts else ""
     argument = parts[1].strip() if len(parts) > 1 else ""
 
+    if word == "/start":
+        await send_panel(context, message, store)
+        return True
+
     if word in ("/away", "/back", "/status"):
         reply = owner_command_reply(cfg, store, text)
         if reply:
@@ -935,11 +1087,14 @@ async def handle_owner_commands(
         return True
 
     if word == "/addpack":
+        set_pack_wait(store, message.from_user.id, False)
         if not argument:
+            set_pack_wait(store, message.from_user.id, True)
             await send_reply(
                 context,
                 message,
-                "أرسل رابط الحزمة أو اسمها:\n/addpack https://t.me/addstickers/NAME",
+                "أرسل رابط الحزمة أو اسمها الحين وأنا أستوردها كلها (خلال ٥ دقايق).\n"
+                "مثال: https://t.me/addstickers/NAME",
             )
             return True
         reply = await import_pack(context, store, argument, str(message.from_user.id))
@@ -1005,7 +1160,7 @@ async def handle_owner_commands(
         await send_reply(
             context,
             message,
-            "قل لي رقم الملصق: /delsticker 3 — أو /delsticker all — أو /delsticker pack NAME — أو رد على الملصق بالأمر.",
+            "قل لي رقم الملصق: /delsticker 3 — أو /delsticker pack NAME — أو /delsticker all — أو رد على الملصق بالأمر.",
         )
         return True
 
@@ -1030,6 +1185,10 @@ async def maybe_reply(update: Update, context: ContextTypes.DEFAULT_TYPE, messag
         if message.sticker and sticker_wait_active(store, sender.id):
             set_sticker_wait(store, sender.id, False)
             await send_reply(context, message, save_sticker(store, message.sticker, str(sender.id)))
+            return
+        if text and pack_wait_active(store, sender.id) and not text.startswith("/"):
+            set_pack_wait(store, sender.id, False)
+            await send_reply(context, message, await import_pack(context, store, text, str(sender.id)))
             return
         if await handle_owner_commands(context, message, text, cfg, store):
             return
@@ -1140,6 +1299,108 @@ async def on_owner_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -
     if not is_owner(cfg, store, message.from_user.id):
         return
     await handle_owner_commands(context, message, message_text(message), cfg, store)
+
+
+ADD_PACK_HINT = (
+    "➕ إضافة حزمة ملصقات\n\n"
+    "أرسل رابط الحزمة أو اسمها الحين (خلال ٥ دقايق) وأنا أستوردها كلها:\n"
+    "https://t.me/addstickers/NAME\n\n"
+    f"الحد {STICKER_LIMIT} ملصق، والمكرر ما ينحسب."
+)
+
+
+async def on_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """لوحة التحكم — لصاحب الحساب فقط."""
+    cfg: Config = context.application.bot_data["cfg"]
+    store: Store = context.application.bot_data["store"]
+    message = update.effective_message
+    if message is None or message.from_user is None:
+        return
+    connection_id = getattr(message, "business_connection_id", None)
+    if not is_owner(cfg, store, message.from_user.id, connection_id):
+        await send_reply(context, message, "هذا حساب فيه بوت ردود تلقائية. أرسل رسالتك عادي.")
+        return
+    await send_panel(context, message, store)
+
+
+async def on_panel_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """أزرار لوحة التحكم."""
+    cfg: Config = context.application.bot_data["cfg"]
+    store: Store = context.application.bot_data["store"]
+    query = update.callback_query
+    if query is None or query.message is None:
+        return
+    connection_id = getattr(query.message, "business_connection_id", None)
+    if query.from_user is None or not is_owner(cfg, store, query.from_user.id, connection_id):
+        await query.answer("اللوحة لصاحب الحساب بس.")
+        return
+
+    data = query.data or ""
+
+    if data == "panel:away":
+        store.set_away(True)
+        LOG.info("وضع الغياب: مفعّل (من اللوحة)")
+        await query.answer("شغّلت الردود ✅")
+        await edit_panel(query, store)
+        return
+
+    if data == "panel:back":
+        store.set_away(False)
+        LOG.info("وضع الغياب: موقوف (من اللوحة)")
+        await query.answer("وقفت الردود ⏸")
+        await edit_panel(query, store)
+        return
+
+    if data in ("panel:status", "panel:home"):
+        await query.answer()
+        await edit_panel(query, store)
+        return
+
+    if data.startswith("panel:stickers"):
+        page = 0
+        parts = data.split(":")
+        if len(parts) > 2 and parts[2].isdigit():
+            page = int(parts[2])
+        await query.answer()
+        await edit_panel(query, store, page=page, view="stickers")
+        return
+
+    if data == "panel:addpack":
+        set_pack_wait(store, query.from_user.id, True)
+        await query.answer("أرسل رابط الحزمة")
+        kwargs = {"chat_id": query.message.chat_id, "text": ADD_PACK_HINT}
+        if connection_id:
+            kwargs["business_connection_id"] = connection_id
+        await context.bot.send_message(**kwargs)
+        return
+
+    if data.startswith("stk:"):
+        try:
+            sticker_id = int(data.split(":", 1)[1])
+        except (IndexError, ValueError):
+            await query.answer("زر غير معروف.")
+            return
+        row = store.sticker_by_id(sticker_id)
+        if row is None:
+            await query.answer("هذا الملصق انحذف.")
+            await edit_panel(query, store, view="stickers")
+            return
+        await query.answer("هذا الملصق 👇")
+        await send_sticker(context, query.message, row)
+        return
+
+    if data.startswith("del:"):
+        try:
+            sticker_id = int(data.split(":", 1)[1])
+        except (IndexError, ValueError):
+            await query.answer("زر غير معروف.")
+            return
+        removed = store.delete_sticker_by_id(sticker_id)
+        await query.answer("حذفته 🗑" if removed else "ما لقيته.")
+        await edit_panel(query, store, view="stickers")
+        return
+
+    await query.answer()
 
 
 async def on_id_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1253,6 +1514,10 @@ def main() -> None:
     application.add_handler(
         CommandHandler("id", on_id_command, filters=filters.ChatType.PRIVATE)
     )
+    application.add_handler(
+        CommandHandler("start", on_start, filters=filters.ChatType.PRIVATE)
+    )
+    application.add_handler(CallbackQueryHandler(on_panel_callback))
     application.add_handler(
         MessageHandler(filters.ChatType.PRIVATE & ~filters.COMMAND, on_private_message)
     )

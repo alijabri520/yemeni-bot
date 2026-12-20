@@ -558,6 +558,53 @@ STICKER_REQUEST_VERBS = (
 )
 
 
+PACK_NAME_RE = re.compile(r"^[A-Za-z0-9_]{3,64}$")
+
+
+def looks_like_pack(text: str) -> bool:
+    """رابط حزمة أو اسم حزمة معقول (كلمة واحدة إنجليزية/أرقام)."""
+    value = (text or "").strip()
+    if not value:
+        return False
+    if "addstickers" in value.lower() or "t.me/" in value.lower():
+        return True
+    return bool(PACK_NAME_RE.match(value))
+
+
+def sticker_status_text(store: Store) -> str:
+    total = store.count_stickers()
+    if not total:
+        return (
+            "ما عندك ملصقات محفوظة بعد.\n\n"
+            "أضف حزمة: اضغط «➕ إضافة حزمة» في اللوحة أو أرسل /addpack، "
+            "وبعدها أرسل رابط الحزمة مثل:\n"
+            "https://t.me/addstickers/NAME"
+        )
+    return (
+        f"عندك {total}/{STICKER_TOTAL_LIMIT} ملصق: "
+        f"خاص {store.count_stickers('private')} · مجموعات {store.count_stickers('groups')} · "
+        f"مميزة {store.count_favorites()}.\n"
+        "/stickers يعرض القائمة، و/addpack يضيف حزمة، و⭐ في اللوحة يعلّم المفضل."
+    )
+
+
+STICKER_ASK_MARKERS = (
+    "وين", "فين", "ليش", "كم", "ما في", "مافي", "ما عندك", "عندك", "عندي", "شوف", "أشوف",
+)
+
+
+def asks_about_stickers(text: str, store: Store) -> bool:
+    """سؤال عن الملصقات (وين/فين/كم…) أو أي ذكر لها لما ما فيه ولا ملصق."""
+    low = (text or "").lower()
+    if not any(word in low for word in STICKER_REQUEST_WORDS):
+        return False
+    if wants_sticker(text):
+        return False
+    if store.count_stickers() == 0:
+        return True
+    return any(marker in low for marker in STICKER_ASK_MARKERS)
+
+
 def wants_sticker(text: str) -> bool:
     """هل الطلب بالكلام: أرسل/ورني ملصق؟"""
     low = (text or "").lower()
@@ -1373,6 +1420,12 @@ async def handle_owner_commands(
         await send_reply(context, message, reply)
         return True
 
+    if word == "/cancel":
+        set_pack_wait(store, message.from_user.id, False)
+        set_sticker_wait(store, message.from_user.id, False)
+        await send_reply(context, message, "ألغيت الانتظار. ما حفظت شي.")
+        return True
+
     if word in ("/fav", "/favs"):
         if word == "/favs":
             rows = store.favorites()
@@ -1543,8 +1596,17 @@ async def maybe_reply(update: Update, context: ContextTypes.DEFAULT_TYPE, messag
             return
         if text and pack_wait_active(store, sender.id) and not text.startswith("/"):
             chosen = pack_wait_category(store, sender.id)
-            set_pack_wait(store, sender.id, False)
+            set_pack_wait(store, sender.id, False)  # محاولة وحدة فقط
             category, pack_arg = parse_pack_argument(text)
+            if not looks_like_pack(pack_arg):
+                await send_reply(
+                    context,
+                    message,
+                    "ما فهمت اسم حزمة، فألغيت الإضافة (ما حفظت شي).\n\n"
+                    "لو تبي تضيفها: اضغط «➕ إضافة حزمة» أو /addpack، "
+                    "وأرسل رابط مثل https://t.me/addstickers/NAME",
+                )
+                return
             if category == DEFAULT_STICKER_CATEGORY:
                 category = chosen
             await send_reply(
@@ -1560,7 +1622,8 @@ async def maybe_reply(update: Update, context: ContextTypes.DEFAULT_TYPE, messag
             await send_reply(
                 context,
                 message,
-                "أمر غير معروف. الأوامر: /start /away /back /status /stickers /addsticker /addpack /delsticker",
+                "أمر غير معروف. الأوامر: /start /away /back /status /stickers /addsticker "
+                "/addpack /delsticker /fav /favs /cancel",
             )
             return
         # صاحب الحساب في الخاص: نكمل ونرد دايمًا، بدون شرط وضع الغياب.
@@ -1621,7 +1684,7 @@ async def maybe_reply(update: Update, context: ContextTypes.DEFAULT_TYPE, messag
             LOG.info("ردّينا بملصق على ملصق لـ%s (%s)", sender.id, row[0])
             return
 
-    # طلب بالكلام: «أرسل ملصق» → من تصنيف خاص
+    # طلب بالكلام: «أرسل ملصق» → من تصنيف خاص (أو رد صريح لو ما فيه ملصقات)
     if text and wants_sticker(text):
         row = pick_sticker(store, DEFAULT_STICKER_CATEGORY)
         if row is not None and await send_sticker(context, message, row):
@@ -1629,6 +1692,21 @@ async def maybe_reply(update: Update, context: ContextTypes.DEFAULT_TYPE, messag
             store.add_history(chat_key, "me", "[ملصق]")
             LOG.info("أرسلنا ملصقًا بطلب صريح من %s (%s)", sender.id, row[0])
             return
+        status = sticker_status_text(store)
+        await send_reply(context, message, status)
+        store.add_history(chat_key, "customer", text)
+        store.add_history(chat_key, "me", status)
+        LOG.info("طلب ملصق وما في ملصقات محفوظة (%s)", sender.id)
+        return
+
+    # سؤال عن الملصقات → حالة صريحة بدل رد ضعيف من النموذج
+    if text and asks_about_stickers(text, store):
+        status = sticker_status_text(store)
+        await send_reply(context, message, status)
+        store.add_history(chat_key, "customer", text)
+        store.add_history(chat_key, "me", status)
+        LOG.info("سؤال عن الملصقات (%s) → رد حالة صريح", sender.id)
+        return
 
     stickers = (
         store.list_stickers(category=sticker_category)
@@ -1986,7 +2064,7 @@ def main() -> None:
         CommandHandler(
             [
                 "away", "back", "status", "addsticker", "addpack",
-                "stickers", "delsticker", "fav", "favs",
+                "stickers", "delsticker", "fav", "favs", "cancel",
             ],
             on_owner_command,
             filters=filters.ChatType.PRIVATE,

@@ -653,6 +653,7 @@ SYSTEM_PROMPT_TEMPLATE = """أنت تكتب ردودًا قصيرة نيابة �
 - مسموح تمزح بألفاظ مثل: يا كلب، يا حمار، يا ثور، يا بنيري، يا راس البقر، يا مجنون، يا دوب — بشرط تكون مزح وضحك، مو إهانة.
 - لو أحد سبّك أو غلّظ عليك، رد بمزح مضبوط يضحّك بنفس النبرة: «ههههه يا كلب أنت اللي بديت» — بلا زعل وبلا تصعيد.
 - نادِ الشخص باسمه أحيانًا: «يا فلان...» — مرة في الرد، مو في كل جملة، ولو الاسم ما وصلك لا تخترع اسم.
+- لا تختم كل رد بسؤال. السؤال مرة كل ٣–٤ ردود على الأكثر. أغلب الردود تكون مغلقة: تعليق، مزح، أو جواب مباشر بلا سؤال.
 - ممنوع تتعرض للأم أو الأب أو التربية أو الأصل حتى في المزح: لا «قليل التربية» ولا «ما جابك إلا اللي ربّاك» ولا شي عن أهله.
 - ممنوع الخليجي والمصري. اكتب مثل ما الناس تكتب في الواتس: بسيط، بدون تشكيل، بدون مقدمات، بدون إيموجي كثير.
 
@@ -1152,6 +1153,23 @@ def has_wake_word(text: str) -> bool:
     """هل ينادي المستخدم البوت باسمه (فوفو)؟ يعامل معاملة المنشن."""
     norm = normalize_arabic(text)
     return any(word in norm for word in WAKE_WORDS)
+
+
+def strip_trailing_question(text: str) -> str:
+    """يشيل سؤال الختام من الرد (لو فيه جزء قبله ينفع يبقى لحاله)."""
+    value = (text or "").strip()
+    if not value.endswith(("؟", "?")):
+        return text
+    for sep in ("،", ",", "؛"):
+        idx = value.rfind(sep)
+        if idx > 0:
+            head = value[:idx].strip()
+            if len(head.split()) >= 2:
+                return head
+    parts = [part for part in re.split(r"(?<=[؟?])\s+", value) if part.strip()]
+    if len(parts) > 1:
+        return " ".join(parts[:-1]).strip()
+    return text
 
 
 def group_should_reply(message, bot_username: Optional[str], bot_id: Optional[int]) -> bool:
@@ -2089,6 +2107,18 @@ async def maybe_reply(update: Update, context: ContextTypes.DEFAULT_TYPE, messag
         return
 
     reply_text, sticker_index = split_sticker_marker(reply, len(stickers))
+
+    # ما نختم كل رد بسؤال: لو الرد اللي قبله انتهى بسؤال، نشيل سؤال الختام
+    if reply_text and reply_text.rstrip().endswith(("؟", "?")):
+        q_key = f"endedq:{chat_key}"
+        if store.get(q_key) == "1":
+            trimmed = strip_trailing_question(reply_text)
+            if trimmed and trimmed != reply_text:
+                LOG.info("شلنا سؤال الختام (الرد اللي قبله انتهى بسؤال) في %s", chat_key)
+                reply_text = trimmed
+        store.set(q_key, "1" if reply_text.rstrip().endswith(("؟", "?")) else "0")
+    elif reply_text:
+        store.set(f"endedq:{chat_key}", "0")
     sent_sticker = False
     if sticker_index and (owner or is_group):
         # الخاص: تصنيف «خاص» · المجموعات: تصنيف «مجموعات» — ملصق واحد بالرد
@@ -2726,7 +2756,7 @@ def main() -> None:
         store.count_stickers("groups"),
     )
     LOG.info(
-        "النسخة: panel+packs+fav-11 | owner_ids=%s | فلتر العمر=%ss | سلسلة النماذج=%s",
+        "النسخة: panel+packs+fav-12 | owner_ids=%s | فلتر العمر=%ss | سلسلة النماذج=%s",
         sorted(cfg.owner_ids),
         cfg.max_message_age_seconds,
         model_chain(cfg),

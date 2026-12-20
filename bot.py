@@ -607,12 +607,19 @@ class Store:
             self._notify()
         return removed
 
+    def kv_by_prefix(self, prefix: str) -> list:
+        with self._lock:
+            return self._conn.execute(
+                "SELECT key, value FROM kv WHERE key LIKE ?", (prefix + "%",)
+            ).fetchall()
+
     def export_state(self) -> dict:
         rows = self.list_stickers()
         return {
             "version": 1,
             "saved_at": int(time.time()),
             "away": self.is_away(),
+            "recent_stickers": {row[0]: row[1] for row in self.kv_by_prefix("recent_stickers:")},
             "custom_emojis": [
                 {"custom_emoji_id": row[0], "emoji": row[1] or "", "pack": row[2] or ""}
                 for row in self.custom_emojis()
@@ -636,6 +643,9 @@ class Store:
             return 0
         if "away" in state:
             self.set("away", "1" if state.get("away") else "0")
+        for key, value in (state.get("recent_stickers") or {}).items():
+            if isinstance(key, str) and key.startswith("recent_stickers:"):
+                self.set(key, str(value))
         for item in state.get("custom_emojis") or []:
             if isinstance(item, dict) and item.get("custom_emoji_id"):
                 self.add_custom_emoji(
@@ -868,11 +878,23 @@ def wants_more_stickers(text: str) -> bool:
     return any(word in value for word in MORE_STICKER_WORDS)
 
 
-def pick_stickers(store: Store, category: str, count: int = 3) -> list:
-    """يختار عدة ملصقات مختلفة: المفضلة أولًا ثم الباقي، بدون تكرار."""
+def pick_stickers(store: Store, category: str, count: int = 3, chat_id=None) -> list:
+    """يختار عدة ملصقات مختلفة: المفضلة أولًا ثم الباقي، بدون تكرار.
+
+    لو انعطى chat_id: نتجنب آخر ١٠ ملصقات مرسلة في نفس المحادثة ونسجّلها.
+    """
     rows = sendable_rows(store.list_stickers(category=category))
     if not rows:
         return []
+    if chat_id is not None:
+        recent = set(recent_sticker_ids(store, chat_id))
+        fresh = [row for row in rows if str(row[0]) not in recent]
+        if not fresh:
+            return []
+        picked = random.sample(fresh, min(max(1, count), len(fresh)))
+        for row in picked:
+            remember_sticker(store, chat_id, row[0])
+        return picked
     favorites = [row for row in rows if len(row) > 6 and row[6]]
     others = [row for row in rows if not (len(row) > 6 and row[6])]
     random.shuffle(favorites)
@@ -1073,11 +1095,22 @@ def sticker_send_allowed(store: Store, chat_id: int) -> bool:
     return True
 
 
-def pick_sticker(store: Store, category: str) -> Optional[tuple]:
-    """يختار ملصقًا من التصنيف: المفضلة أولًا، وإلا أي ملصق منه."""
+def pick_sticker(store: Store, category: str, chat_id=None) -> Optional[tuple]:
+    """يختار ملصقًا من التصنيف: المفضلة أولًا، وإلا أي ملصق منه.
+
+    لو انعطى chat_id: نتجنب آخر ١٠ ملصقات مرسلة في نفس المحادثة ونسجّلها.
+    """
     rows = sendable_rows(store.list_stickers(category=category))
     if not rows:
         return None
+    if chat_id is not None:
+        recent = set(recent_sticker_ids(store, chat_id))
+        fresh = [row for row in rows if str(row[0]) not in recent]
+        if not fresh:
+            return None
+        row = random.choice(fresh)
+        remember_sticker(store, chat_id, row[0])
+        return row
     favorites = [row for row in rows if len(row) > 6 and row[6]]
     return random.choice(favorites or rows)
 
@@ -2633,7 +2666,7 @@ async def maybe_reply(update: Update, context: ContextTypes.DEFAULT_TYPE, messag
 
     # ملصق بملصق: نرد بملصق من نفس التصنيف (المفضلة أولًا) بدون كلام
     if (owner or is_group) and message.sticker is not None and sticker_send_allowed(store, message.chat_id):
-        row = pick_sticker(store, sticker_category)
+        row = pick_sticker(store, sticker_category, message.chat_id)
         if row is not None and await send_sticker(context, message, row):
             store.add_history(chat_key, "customer", "[ملصق]")
             store.add_history(chat_key, "me", "[ملصق]")
@@ -2642,7 +2675,7 @@ async def maybe_reply(update: Update, context: ContextTypes.DEFAULT_TYPE, messag
 
     # طلب بالكلام: «أرسل ملصق» → من تصنيف خاص (أو رد صريح لو ما فيه ملصقات)
     if owner and text and wants_sticker(text) and sticker_send_allowed(store, message.chat_id):
-        row = pick_sticker(store, DEFAULT_STICKER_CATEGORY)
+        row = pick_sticker(store, DEFAULT_STICKER_CATEGORY, message.chat_id)
         if row is not None and await send_sticker(context, message, row):
             store.add_history(chat_key, "customer", text)
             store.add_history(chat_key, "me", "[ملصق]")
@@ -2660,7 +2693,7 @@ async def maybe_reply(update: Update, context: ContextTypes.DEFAULT_TYPE, messag
         if not sticker_send_allowed(store, message.chat_id):
             LOG.info("حد إرسال الملصقات: تجاهل طلب إضافي في %s", message.chat_id)
             return
-        extra = pick_stickers(store, sticker_category, 3)
+        extra = pick_stickers(store, sticker_category, 3, message.chat_id)
         sent_count = 0
         for row in extra:
             if await send_sticker(context, message, row):
@@ -3507,7 +3540,7 @@ def main() -> None:
         store.count_stickers("groups"),
     )
     LOG.info(
-        "النسخة: panel+packs+fav-36 | owner_ids=%s | فلتر العمر=%ss | سلسلة النماذج=%s",
+        "النسخة: panel+packs+fav-37 | owner_ids=%s | فلتر العمر=%ss | سلسلة النماذج=%s",
         sorted(cfg.owner_ids),
         cfg.max_message_age_seconds,
         model_chain(cfg),

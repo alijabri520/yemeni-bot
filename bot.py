@@ -853,7 +853,7 @@ def wants_more_stickers(text: str) -> bool:
 
 def pick_stickers(store: Store, category: str, count: int = 3) -> list:
     """يختار عدة ملصقات مختلفة: المفضلة أولًا ثم الباقي، بدون تكرار."""
-    rows = store.list_stickers(category=category)
+    rows = sendable_rows(store.list_stickers(category=category))
     if not rows:
         return []
     favorites = [row for row in rows if len(row) > 6 and row[6]]
@@ -868,7 +868,7 @@ STICKER_SEND_MIN_SECONDS = 3
 
 STICKER_AFTER_REPLY_PRIVATE = True   # الملصق مسموح في محادثة المالك
 STICKER_AFTER_REPLY_GROUPS = True    # ومسموح في المجموعات
-STICKER_AFTER_REPLY_CHANCE = 0.30    # بس بنسبة ٣٠٪ من الردود
+STICKER_AFTER_REPLY_CHANCE = 0.10    # نادر جدًا: ١٠٪ من الردود
 STICKER_MOODS = ("laugh", "sad", "love", "cheer")  # نبرة تناسب ملصق (المحايد والجدي: لا)
 
 
@@ -933,9 +933,20 @@ def classify_mood(text: str) -> str:
     return max(order, key=lambda m: (scores.get(m, 0), -order.index(m)))
 
 
+def sendable_rows(rows: list) -> list:
+    """يستثني ملصقات الحزم المستوردة من إيموجي (مضببة 100×100) — ما تنرسل أبدًا."""
+    out = []
+    for row in rows:
+        tag = str((row[4] if len(row) > 4 else "") or "")
+        if tag.startswith("emoji:"):
+            continue
+        out.append(row)
+    return out
+
+
 def pick_favorite_sticker(store: Store, chat_id, mood: Optional[str] = None) -> Optional[tuple]:
     """ملصق مميز يناسب نبرة الرد، وما يكرر نفسه مرتين ورا بعض."""
-    rows = store.favorites()
+    rows = sendable_rows(store.favorites())
     if not rows:
         return None
     key = f"last_sticker:{chat_id}"
@@ -1025,7 +1036,7 @@ def sticker_send_allowed(store: Store, chat_id: int) -> bool:
 
 def pick_sticker(store: Store, category: str) -> Optional[tuple]:
     """يختار ملصقًا من التصنيف: المفضلة أولًا، وإلا أي ملصق منه."""
-    rows = store.list_stickers(category=category)
+    rows = sendable_rows(store.list_stickers(category=category))
     if not rows:
         return None
     favorites = [row for row in rows if len(row) > 6 and row[6]]
@@ -1952,10 +1963,11 @@ async def import_emoji_pack(
     category: str = DEFAULT_STICKER_CATEGORY,
     favorite: bool = True,
 ) -> str:
-    """يحوّل حزمة إيموجي مخصص إلى ملصقات قابلة للإرسال.
+    """يحفظ إيموجي الحزمة كإيموجي بريميوم (custom emoji) — بدون أي رسالة في المحادثة.
 
-    تيليجرام ما يسمح بإرسال إيموجي الحزمة كملصق (can't send emoji stickers in messages)،
-    فنسحب ملف كل عنصر بـ getFile ونعيد رفعه كملصق في محادثة المالك، ونحفظ الـ file_id الجديد.
+    الاستيراد صامت تمامًا: ما نرسل ولا ملصق ولا صورة في محادثة المستخدم.
+    نقرأ الحزمة بـ getStickerSet ونحفظ custom_emoji_id لكل عنصر، وهذا اللي ينرسل
+    بعدين داخل نص الردود. أي ملصقات قديمة مستوردة من نفس الحزمة (مضببة 100×100) تنحذف.
     """
     name = parse_emoji_pack_name(argument)
     if not name:
@@ -1969,67 +1981,28 @@ async def import_emoji_pack(
     if not items:
         return f"الحزمة {name} ما فيها عناصر."
 
-    already_imported = store.get(f"custom_imported:{name}") == "1"
-    added = 0
-    failed = 0
-    saved_custom = 0
+    saved = 0
     for sticker in items:
-        try:
-            custom_id = getattr(sticker, "custom_emoji_id", None)
-            if custom_id and store.add_custom_emoji(
-                str(custom_id), getattr(sticker, "emoji", "") or "", name
-            ):
-                saved_custom += 1
-            if already_imported:
-                continue
-            file = await context.bot.get_file(sticker.file_id)
-            data = await file.download_as_bytearray()
-            sent = await context.bot.send_sticker(chat_id=chat_id, sticker=bytes(data))
-            new_sticker = getattr(sent, "sticker", None)
-            if new_sticker is None:
-                failed += 1
-                continue
-            custom_id = getattr(sticker, "custom_emoji_id", None)
-            if custom_id:
-                store.add_custom_emoji(str(custom_id), getattr(sticker, "emoji", "") or "", name)
-            new_id = store.add_sticker(
-                new_sticker.file_id,
-                getattr(new_sticker, "file_unique_id", None),
-                getattr(sticker, "emoji", "") or "",
-                added_by,
-                f"emoji:{name}",
-                category,
-            )
-            if new_id is None:
-                continue
-            added += 1
-            if favorite:
-                store.toggle_favorite(new_id)
-            await asyncio.sleep(0.25)
-        except Exception as exc:  # noqa: BLE001
-            failed += 1
-            LOG.warning("تعذر تحويل عنصر إيموجي %s: %s", getattr(sticker, "custom_emoji_id", "?"), exc)
-            await asyncio.sleep(0.5)
+        custom_id = getattr(sticker, "custom_emoji_id", None)
+        if not custom_id:
+            continue
+        if store.add_custom_emoji(str(custom_id), getattr(sticker, "emoji", "") or "", name):
+            saved += 1
     store.set(f"custom_imported:{name}", "1")
+
+    removed = 0
+    tag = f"emoji:{name}"
+    for row in store.list_stickers():
+        if len(row) > 4 and str(row[4] or "") == tag:
+            if store.delete_sticker_by_id(row[0]):
+                removed += 1
+
+    total_pack = sum(1 for st in items if getattr(st, "custom_emoji_id", None))
     LOG.info(
-        "حزمة إيموجي %s: انضاف %s ملصق، فشل %s، إيموجي بريميوم جديد %s (المجموع %s)، تصنيف=%s مميز=%s",
-        name, added, failed, saved_custom, store.count_custom_emojis(), category, favorite,
+        "حزمة إيموجي %s: حفظنا %s إيموجي بريميوم جديد (من %s، المجموع %s) | حذفنا %s ملصق قديم | صفر إرسال",
+        name, saved, total_pack, store.count_custom_emojis(), removed,
     )
-    lines = [f"تم تحويل الحزمة إلى ملصقات مميزة ✅ ({name} · {category_label(category)})"]
-    lines.append(
-        f"إيموجي بريميوم محفوظ: {store.count_custom_emojis()} — ينرسل داخل نص الردود."
-    )
-    if added:
-        lines.append(f"وانضاف {added} ملصق قابل للإرسال.")
-    if failed:
-        lines.append(f"تعذّر تحويل {failed} عنصر.")
-    if favorite and added:
-        lines.append(f"وعلّمتها مميزة ⭐ (المميزة الحالية: {store.count_favorites()}).")
-    lines.append(
-        f"المجموع الحالي: {store.count_stickers()} ملصق "
-        f"(خاص {store.count_stickers('private')} · مجموعات {store.count_stickers('groups')})."
-    )
-    return "\n".join(lines)
+    return f"تمت إضافة الحزمة ({total_pack} إيموجي) ✅"
 
 
 def sticker_kind(sticker) -> str:
@@ -3437,7 +3410,7 @@ def main() -> None:
         store.count_stickers("groups"),
     )
     LOG.info(
-        "النسخة: panel+packs+fav-30 | owner_ids=%s | فلتر العمر=%ss | سلسلة النماذج=%s",
+        "النسخة: panel+packs+fav-31 | owner_ids=%s | فلتر العمر=%ss | سلسلة النماذج=%s",
         sorted(cfg.owner_ids),
         cfg.max_message_age_seconds,
         model_chain(cfg),

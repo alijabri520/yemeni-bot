@@ -712,7 +712,7 @@ SYSTEM_PROMPT_TEMPLATE = """أنت تكتب ردودًا قصيرة نيابة �
 {insult_block}
 - لما الكلام محترم أو عادي: ممنوع أي سب أو تغلّظ — رد عادي بلهجة، مزح خفيف إذا المقام يسمح.
 - بلا تصعيد وبلا تهديد.
-- نادِ الشخص باسمه أحيانًا: «يا فلان...» — مرة في الرد، مو في كل جملة، ولو الاسم ما وصلك لا تخترع اسم.
+{name_block}
 - لا تختم كل رد بسؤال. السؤال مرة كل ٣–٤ ردود على الأكثر. أغلب الردود تكون مغلقة: تعليق، مزح، أو جواب مباشر بلا سؤال.
 - خط أحمر ما يتعداه أبدًا: لا قذف صريح، ولا تعرض للأهل أو الدين أو الأصل، ولا تهديد — حتى لو الطرف الثاني بدأ. الغلظة تكون في المزح، مو في القذف.
 - ممنوع الخليجي والمصري. اكتب مثل ما الناس تكتب في الواتس: بسيط، بدون تشكيل، بدون مقدمات، بدون إيموجي كثير.
@@ -763,16 +763,33 @@ INSULT_BLOCK = """- مسموح تمزح بألفاظ مثل: يا كلب، يا 
 - ممنوع التهدئة والوعظ والنصيحة في الرد على الشتيمة: لا «اهدأ»، لا «شل لسانك»، لا «ما يصح»، لا «عيب»، لا «الله يهديك»، ولا «خلينا نحترم بعض». الشتيمة ترد بشتيمة، مو بموعظة ولا بتغيير موضوع."""
 
 
-def build_system_prompt(stickers: list, allow_insults: bool = False) -> str:
+def build_system_prompt(
+    stickers: list, allow_insults: bool = False, sender_name: str = ""
+) -> str:
     block = INSULT_BLOCK if allow_insults else NO_INSULT_BLOCK
+    name = (sender_name or "").strip().split(" ")[0] if (sender_name or "").strip() else ""
+    if name:
+        name_block = (
+            f"- الاسم المسموح للمناداة: «{name}» فقط (من حساب تيليجرام). "
+            "ممنوع أي اسم أو لقب ثاني: لا اسم من المحادثة السابقة، ولا «يا عم»، ولا «يا قلب»، "
+            "ولا «يا روح»، ولا أي لقب مخترع. ونادِ بالاسم مرة كل فترة، مو في كل رد."
+        )
+    else:
+        name_block = (
+            "- ما وصلك اسم لهذا الشخص: ممنوع تناديه بأي اسم أو لقب إطلاقًا — لا اسم مخترع، "
+            "ولا «يا عم»، ولا «يا قلب»، ولا «يا روح»، ولا أي لقب."
+        )
     if not stickers:
-        return SYSTEM_PROMPT_TEMPLATE.format(sticker_block="", insult_block=block)
+        return SYSTEM_PROMPT_TEMPLATE.format(
+            sticker_block="", insult_block=block, name_block=name_block
+        )
     items = "\n".join(
         f"{idx} — {row[3] or '🙂'}" + (" ⭐" if len(row) > 6 and row[6] else "")
         for idx, row in enumerate(stickers, start=1)
     )
     return SYSTEM_PROMPT_TEMPLATE.format(
-        sticker_block=STICKER_BLOCK.format(items=items), insult_block=block
+        sticker_block=STICKER_BLOCK.format(items=items), insult_block=block,
+        name_block=name_block,
     )
 
 
@@ -1262,7 +1279,9 @@ def generate_reply(
             "اختر كلمة مختلفة تمامًا من نفس النوع: "
             + avoid_insults
         )
-    system = build_system_prompt(stickers or [], allow_insults=allow_insults)
+    system = build_system_prompt(
+        stickers or [], allow_insults=allow_insults, sender_name=sender_name
+    )
     models = model_chain(cfg)
     providers = []
     for model in models:
@@ -1464,6 +1483,28 @@ def strip_insults_from_reply(text: str) -> str:
     for word in INSULT_DETECT_WORDS:
         out = out.replace("يا " + word, "").replace("يا" + word, "")
     out = re.sub(r"\s{2,}", " ", out).strip(" ،,.-—\n")
+    return out
+
+
+NAME_CALL_WHITELIST = ("خوي",)
+
+
+def strip_invented_names(text: str, allowed_name: str = "", allow_call: bool = True) -> str:
+    """يشيل أي مناداة باسم أو لقب غير اسم صاحب الحساب الحقيقي."""
+    if not text:
+        return text
+    allowed = (allowed_name or "").strip().split(" ")[0] if (allowed_name or "").strip() else ""
+
+    def repl(match):
+        word = match.group(1)
+        if allowed and word == allowed:
+            return match.group(0) if allow_call else ""
+        if word in NAME_CALL_WHITELIST:
+            return match.group(0)
+        return ""
+
+    out = re.sub(r"(?:^|\s)يا\s+([^\s،,.!؟:؛«»\"]+)", repl, text)
+    out = re.sub(r"\s{2,}", " ", out).strip(" ،,")
     return out
 
 
@@ -2688,6 +2729,14 @@ async def maybe_reply(update: Update, context: ContextTypes.DEFAULT_TYPE, messag
 
     reply_text, sticker_index = split_sticker_marker(reply, len(stickers))
 
+    # ممنوع اختراع أسماء: الاسم الحقيقي فقط (من تيليجرام)، ومرة كل فترة مو كل رد
+    if reply_text:
+        name_call_allowed = random.random() < 0.30
+        cleaned = strip_invented_names(reply_text, sender_name, name_call_allowed)
+        if cleaned and cleaned != reply_text:
+            LOG.info("شلنا مناداة باسم مو اسمه: %r → %r", reply_text[:60], cleaned[:60])
+            reply_text = cleaned
+
     # ما نختم كل رد بسؤال: لو الرد اللي قبله انتهى بسؤال، نشيل سؤال الختام
     if reply_text and reply_text.rstrip().endswith(("؟", "?")):
         q_key = f"endedq:{chat_key}"
@@ -3410,7 +3459,7 @@ def main() -> None:
         store.count_stickers("groups"),
     )
     LOG.info(
-        "النسخة: panel+packs+fav-31 | owner_ids=%s | فلتر العمر=%ss | سلسلة النماذج=%s",
+        "النسخة: panel+packs+fav-32 | owner_ids=%s | فلتر العمر=%ss | سلسلة النماذج=%s",
         sorted(cfg.owner_ids),
         cfg.max_message_age_seconds,
         model_chain(cfg),

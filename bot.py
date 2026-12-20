@@ -85,6 +85,8 @@ class Config:
     max_reply_chars: int
     rate_limit_per_hour: int
     min_seconds_between_replies: int
+    group_rate_limit_per_hour: int
+    group_min_seconds: int
     max_message_age_seconds: int
     http_timeout: int
     temperature: float
@@ -113,6 +115,8 @@ class Config:
             max_reply_chars=max(40, _env_int("MAX_REPLY_CHARS", 300)),
             rate_limit_per_hour=max(1, _env_int("RATE_LIMIT_PER_HOUR", 20)),
             min_seconds_between_replies=max(0, _env_int("MIN_SECONDS_BETWEEN_REPLIES", 4)),
+            group_rate_limit_per_hour=max(1, _env_int("GROUP_RATE_LIMIT_PER_HOUR", 10)),
+            group_min_seconds=max(5, _env_int("GROUP_MIN_SECONDS_BETWEEN_REPLIES", 60)),
             max_message_age_seconds=max(0, _env_int("MAX_MESSAGE_AGE_SECONDS", 600)),
             http_timeout=max(5, _env_int("HTTP_TIMEOUT", 25)),
             temperature=_env_float("TEMPERATURE", 0.85),
@@ -152,7 +156,8 @@ CREATE TABLE IF NOT EXISTS stickers (
     emoji TEXT,
     added_by TEXT,
     ts INTEGER NOT NULL,
-    set_name TEXT
+    set_name TEXT,
+    category TEXT DEFAULT 'private'
 );
 CREATE TABLE IF NOT EXISTS connections (
     connection_id TEXT PRIMARY KEY,
@@ -162,6 +167,15 @@ CREATE TABLE IF NOT EXISTS connections (
 );
 """
 
+
+STICKER_LIMIT = 120
+
+STICKER_CATEGORIES = {"private": "خاص", "groups": "مجموعات"}
+DEFAULT_STICKER_CATEGORY = "private"
+
+
+def category_label(category: str) -> str:
+    return STICKER_CATEGORIES.get(category or DEFAULT_STICKER_CATEGORY, "خاص")
 
 class Store:
     def __init__(self, path: str) -> None:
@@ -175,6 +189,10 @@ class Store:
             columns = {row[1] for row in self._conn.execute("PRAGMA table_info(stickers)")}
             if "set_name" not in columns:
                 self._conn.execute("ALTER TABLE stickers ADD COLUMN set_name TEXT")
+            if "category" not in columns:
+                self._conn.execute(
+                    "ALTER TABLE stickers ADD COLUMN category TEXT DEFAULT 'private'"
+                )
 
     # --- الحالة ---
     def get(self, key: str, default: str = "") -> str:
@@ -263,6 +281,7 @@ class Store:
         emoji: str,
         added_by: str,
         set_name: str = "",
+        category: str = DEFAULT_STICKER_CATEGORY,
     ) -> Optional[int]:
         with self._lock, self._conn:
             if unique_file_id:
@@ -279,22 +298,43 @@ class Store:
             if total >= STICKER_LIMIT:
                 return -1
             cur = self._conn.execute(
-                "INSERT INTO stickers(file_id, unique_file_id, emoji, added_by, ts, set_name) "
-                "VALUES(?, ?, ?, ?, ?, ?)",
-                (file_id, unique_file_id, emoji, added_by, int(time.time()), set_name or ""),
+                "INSERT INTO stickers(file_id, unique_file_id, emoji, added_by, ts, set_name, category) "
+                "VALUES(?, ?, ?, ?, ?, ?, ?)",
+                (
+                    file_id,
+                    unique_file_id,
+                    emoji,
+                    added_by,
+                    int(time.time()),
+                    set_name or "",
+                    category if category in STICKER_CATEGORIES else DEFAULT_STICKER_CATEGORY,
+                ),
             )
             return int(cur.lastrowid)
 
-    def list_stickers(self, limit: int = 60) -> list:
+    def list_stickers(self, limit: Optional[int] = None, category: Optional[str] = None) -> list:
+        sql = "SELECT id, file_id, unique_file_id, emoji, set_name, category FROM stickers"
+        params: list = []
+        if category:
+            sql += " WHERE COALESCE(category, 'private') = ?"
+            params.append(category)
+        sql += " ORDER BY id"
+        if limit:
+            sql += " LIMIT ?"
+            params.append(limit)
         with self._lock:
-            return self._conn.execute(
-                "SELECT id, file_id, unique_file_id, emoji, set_name FROM stickers ORDER BY id LIMIT ?",
-                (limit,),
-            ).fetchall()
+            return self._conn.execute(sql, tuple(params)).fetchall()
 
-    def count_stickers(self) -> int:
+    def count_stickers(self, category: Optional[str] = None) -> int:
         with self._lock:
-            return int(self._conn.execute("SELECT COUNT(*) FROM stickers").fetchone()[0])
+            if category:
+                row = self._conn.execute(
+                    "SELECT COUNT(*) FROM stickers WHERE COALESCE(category, 'private') = ?",
+                    (category,),
+                ).fetchone()
+            else:
+                row = self._conn.execute("SELECT COUNT(*) FROM stickers").fetchone()
+        return int(row[0])
 
     def sticker_at(self, position: int) -> Optional[tuple]:
         """position يبدأ من ١ حسب ترتيب الإضافة."""
@@ -347,12 +387,24 @@ class Store:
             )
             return int(cur.rowcount or 0)
 
-    def count_stickers_by_set(self) -> list:
+    def count_by_category(self) -> dict:
         with self._lock:
-            return self._conn.execute(
-                "SELECT COALESCE(NULLIF(set_name, ''), '-') AS pack, COUNT(*) "
-                "FROM stickers GROUP BY pack ORDER BY pack"
+            rows = self._conn.execute(
+                "SELECT COALESCE(category, 'private') AS cat, COUNT(*) FROM stickers GROUP BY cat"
             ).fetchall()
+        return {row[0]: int(row[1]) for row in rows}
+
+    def count_stickers_by_set(self, category: Optional[str] = None) -> list:
+        sql = (
+            "SELECT COALESCE(NULLIF(set_name, ''), '-') AS pack, COUNT(*) FROM stickers"
+        )
+        params: tuple = ()
+        if category:
+            sql += " WHERE COALESCE(category, 'private') = ?"
+            params = (category,)
+        sql += " GROUP BY pack ORDER BY pack"
+        with self._lock:
+            return self._conn.execute(sql, params).fetchall()
 
     def delete_all_stickers(self) -> int:
         with self._lock, self._conn:
@@ -373,7 +425,14 @@ class Store:
 # تعليمات اللهجة والأمان
 # ---------------------------------------------------------------------------
 
-STICKER_LIMIT = 60
+STICKER_LIMIT = 120
+
+STICKER_CATEGORIES = {"private": "خاص", "groups": "مجموعات"}
+DEFAULT_STICKER_CATEGORY = "private"
+
+
+def category_label(category: str) -> str:
+    return STICKER_CATEGORIES.get(category or DEFAULT_STICKER_CATEGORY, "خاص")
 MEDIA_MAX_BYTES = 8 * 1024 * 1024
 
 SYSTEM_PROMPT_TEMPLATE = """أنت تكتب ردودًا قصيرة نيابة عن صاحب حساب تيليجرام. صاحب الحساب يمني من صنعاء، ولسانه اللهجة اليمنية الصنعانية.
@@ -710,6 +769,28 @@ async def show_typing(context: ContextTypes.DEFAULT_TYPE, message) -> None:
         pass
 
 
+def group_should_reply(message, bot_username: Optional[str], bot_id: Optional[int]) -> bool:
+    """في المجموعات: نرد بس لما يُذكر البوت أو يُسأل سؤال."""
+    text = message_text(message)
+    low = (text or "").lower()
+    if bot_username and f"@{bot_username.lower()}" in low:
+        return True
+    for entity in (getattr(message, "entities", None) or []):
+        if getattr(entity, "type", "") != "text_mention":
+            continue
+        user = getattr(entity, "user", None)
+        if user is not None and bot_id is not None and getattr(user, "id", None) == bot_id:
+            return True
+    replied = getattr(message, "reply_to_message", None)
+    if replied is not None and bot_id is not None:
+        author = getattr(replied, "from_user", None)
+        if author is not None and getattr(author, "id", None) == bot_id:
+            return True
+    if "؟" in (text or "") or "?" in (text or ""):
+        return True
+    return False
+
+
 def message_text(message) -> str:
     return (message.text or message.caption or "").strip()
 
@@ -751,7 +832,8 @@ def stickers_text(store: Store, page: int = 0) -> str:
     pages = max(1, (total + PANEL_PER_PAGE - 1) // PANEL_PER_PAGE)
     page = max(0, min(page, pages - 1))
     return (
-        f"🧩 ملصقاتك ({total}) — صفحة {page + 1} من {pages}\n\n"
+        f"🧩 ملصقاتك ({total}/{STICKER_LIMIT}) — صفحة {page + 1} من {pages}\n"
+        f"خاص: {store.count_stickers('private')} · مجموعات: {store.count_stickers('groups')}\n\n"
         "اضغط على زر الملصق يوصلك للمعاينة، و🗑 يحذفه."
     )
 
@@ -975,6 +1057,27 @@ def sticker_kind(sticker) -> str:
     return "ثابت"
 
 
+def parse_pack_argument(argument: str) -> tuple:
+    """يرجع (التصنيف, الاسم أو الرابط). التصنيف الافتراضي: خاص."""
+    text = (argument or "").strip()
+    category = DEFAULT_STICKER_CATEGORY
+    words = (
+        ("مجموعات", "groups"),
+        ("مجموعة", "groups"),
+        ("groups", "groups"),
+        ("group", "groups"),
+        ("خاص", "private"),
+        ("خاصة", "private"),
+        ("private", "private"),
+    )
+    for word, cat in words:
+        if text.lower().startswith(word):
+            rest = text[len(word):].lstrip(" :،-")
+            if rest:
+                return cat, rest
+    return category, text
+
+
 def pack_wait_key(user_id: int) -> str:
     return f"pack_wait:{user_id}"
 
@@ -994,8 +1097,20 @@ def pack_wait_active(store: Store, user_id: int) -> bool:
     return time.time() - started <= 300
 
 
-async def import_pack(context: ContextTypes.DEFAULT_TYPE, store: Store, argument: str, added_by: str) -> str:
-    """يستورد حزمة ملصقات كاملة حتى STICKER_LIMIT."""
+async def import_pack(
+    context: ContextTypes.DEFAULT_TYPE,
+    store: Store,
+    argument: str,
+    added_by: str,
+    category: str = DEFAULT_STICKER_CATEGORY,
+) -> str:
+    """يستورد حزمة ملصقات كاملة حتى STICKER_LIMIT داخل تصنيف."""
+    if category not in STICKER_CATEGORIES:
+        category = DEFAULT_STICKER_CATEGORY
+    parsed_category, parsed_argument = parse_pack_argument(argument)
+    if parsed_category != DEFAULT_STICKER_CATEGORY:
+        category = parsed_category
+    argument = parsed_argument
     name = parse_pack_name(argument)
     if not name:
         return "اكتب اسم الحزمة أو رابطها، مثال: /addpack https://t.me/addstickers/NAME"
@@ -1020,6 +1135,7 @@ async def import_pack(context: ContextTypes.DEFAULT_TYPE, store: Store, argument
             getattr(sticker, "emoji", "") or "",
             added_by,
             getattr(sticker, "set_name", "") or getattr(pack, "name", ""),
+            category,
         )
         if result is None:
             duplicate += 1
@@ -1031,7 +1147,7 @@ async def import_pack(context: ContextTypes.DEFAULT_TYPE, store: Store, argument
         kinds[sticker_kind(sticker)] += 1
 
     pack_name = getattr(pack, "name", name)
-    lines = [f"حزمة {pack_name}: انضاف {added} ملصق."]
+    lines = [f"حزمة {pack_name} ({category_label(category)}): انضاف {added} ملصق."]
     if duplicate:
         lines.append(f"كان محفوظ من قبل: {duplicate}.")
     if hit_limit:
@@ -1040,7 +1156,10 @@ async def import_pack(context: ContextTypes.DEFAULT_TYPE, store: Store, argument
     kinds_text = "، ".join(f"{k} {v}" for k, v in kinds.items() if v)
     if kinds_text:
         lines.append("الأنواع: " + kinds_text + ".")
-    lines.append(f"المجموع الحالي: {store.count_stickers()}/{STICKER_LIMIT}.")
+    lines.append(
+        f"المجموع الحالي: {store.count_stickers()}/{STICKER_LIMIT} "
+        f"(خاص {store.count_stickers('private')} · مجموعات {store.count_stickers('groups')})."
+    )
     return "\n".join(lines)
 
 
@@ -1051,6 +1170,7 @@ def save_sticker(store: Store, sticker, added_by: str) -> str:
         getattr(sticker, "emoji", "") or "",
         added_by,
         getattr(sticker, "set_name", "") or "",
+        DEFAULT_STICKER_CATEGORY,
     )
     if new_id is None:
         return "هذا الملصق محفوظ من قبل."
@@ -1099,10 +1219,12 @@ async def handle_owner_commands(
                 context,
                 message,
                 "أرسل رابط الحزمة أو اسمها الحين وأنا أستوردها كلها (خلال ٥ دقايق).\n"
-                "مثال: https://t.me/addstickers/NAME",
+                "مثال: https://t.me/addstickers/NAME\n"
+                "لحزم المجموعات: اكتب «مجموعات» قبل الرابط — والافتراضي «خاص».",
             )
             return True
-        reply = await import_pack(context, store, argument, str(message.from_user.id))
+        category, pack_arg = parse_pack_argument(argument)
+        reply = await import_pack(context, store, pack_arg, str(message.from_user.id), category)
         await send_reply(context, message, reply)
         return True
 
@@ -1120,10 +1242,18 @@ async def handle_owner_commands(
         for index, row in enumerate(rows, start=1):
             emoji = row[3] or "🙂"
             pack = row[4] if len(row) > 4 and row[4] else ""
-            lines.append(f"{index} — {emoji}" + (f" ({pack})" if pack else ""))
-        packs = [(name, count) for name, count in store.count_stickers_by_set() if name and name != "-"]
-        if packs:
-            lines.append("الحزم: " + "، ".join(f"{name} ({count})" for name, count in packs))
+            cat = category_label(row[5] if len(row) > 5 else DEFAULT_STICKER_CATEGORY)
+            tag = f"{pack} · {cat}" if pack else cat
+            lines.append(f"{index} — {emoji} ({tag})")
+        for cat in ("private", "groups"):
+            packs = [
+                (name, count)
+                for name, count in store.count_stickers_by_set(cat)
+                if name and name != "-"
+            ]
+            count = store.count_stickers(cat)
+            head = f"{category_label(cat)} ({count}): "
+            lines.append(head + ("، ".join(f"{n} ({c})" for n, c in packs) if packs else "ما في حزم"))
         await send_reply(context, message, "\n".join(lines))
         for row in rows[:10]:
             await send_sticker(context, message, row)
@@ -1179,8 +1309,10 @@ async def maybe_reply(update: Update, context: ContextTypes.DEFAULT_TYPE, messag
     sender = message.from_user
     if sender is None or sender.is_bot:
         return
-    if message.chat.type != ChatType.PRIVATE:
-        LOG.debug("تجاهل رسالة من نوع شات %s", message.chat.type)
+    chat_type = message.chat.type
+    is_group = chat_type in (ChatType.GROUP, ChatType.SUPERGROUP)
+    if chat_type != ChatType.PRIVATE and not is_group:
+        LOG.debug("تجاهل رسالة من نوع شات %s", chat_type)
         return
 
     connection_id = getattr(message, "business_connection_id", None)
@@ -1194,14 +1326,20 @@ async def maybe_reply(update: Update, context: ContextTypes.DEFAULT_TYPE, messag
         (text or "")[:60],
     )
 
-    if is_owner(cfg, store, sender.id, connection_id):
+    owner = is_owner(cfg, store, sender.id, connection_id) and not is_group
+    if owner:
         if message.sticker and sticker_wait_active(store, sender.id):
             set_sticker_wait(store, sender.id, False)
             await send_reply(context, message, save_sticker(store, message.sticker, str(sender.id)))
             return
         if text and pack_wait_active(store, sender.id) and not text.startswith("/"):
             set_pack_wait(store, sender.id, False)
-            await send_reply(context, message, await import_pack(context, store, text, str(sender.id)))
+            category, pack_arg = parse_pack_argument(text)
+            await send_reply(
+                context,
+                message,
+                await import_pack(context, store, pack_arg, str(sender.id), category),
+            )
             return
         if await handle_owner_commands(context, message, text, cfg, store):
             return
@@ -1212,15 +1350,21 @@ async def maybe_reply(update: Update, context: ContextTypes.DEFAULT_TYPE, messag
                 message,
                 "أمر غير معروف. الأوامر: /start /away /back /status /stickers /addsticker /addpack /delsticker",
             )
-        return
-
-    if text.split("@")[0].lower() == "/id":
-        await send_reply(context, message, f"آيديك في تيليجرام: {sender.id}")
-        return
-    if text.startswith("/"):
-        return
-    if not store.is_away():
-        return
+            return
+        # صاحب الحساب في الخاص: نكمل ونرد دايمًا، بدون شرط وضع الغياب.
+    else:
+        if text.split("@")[0].lower() == "/id":
+            await send_reply(context, message, f"آيديك في تيليجرام: {sender.id}")
+            return
+        if text.startswith("/"):
+            return
+        if not store.is_away():
+            return
+        if is_group and not group_should_reply(
+            message, getattr(context.bot, "username", None), getattr(context.bot, "id", None)
+        ):
+            LOG.info("مجموعة %s: تجاهل (ما فيه ذكر ولا سؤال)", message.chat_id)
+            return
 
     media = {"note": "", "gemini": [], "openrouter": [], "kind": ""}
     if message.sticker or message.photo or message.voice or message.audio \
@@ -1231,17 +1375,35 @@ async def maybe_reply(update: Update, context: ContextTypes.DEFAULT_TYPE, messag
         return
 
     age = message_age_seconds(message)
-    if cfg.max_message_age_seconds and age > cfg.max_message_age_seconds:
+    if not owner and cfg.max_message_age_seconds and age > cfg.max_message_age_seconds:
         LOG.info("تجاهل رسالة قديمة (%ds) من %s", int(age), sender.id)
         return
 
-    if not store.allow(str(sender.id), cfg.rate_limit_per_hour, cfg.min_seconds_between_replies):
+    if is_group:
+        if not store.allow(
+            f"group:{message.chat_id}", cfg.group_rate_limit_per_hour, cfg.group_min_seconds
+        ):
+            LOG.info("حد ردود المجموعة: %s", message.chat_id)
+            return
+    elif not owner and not store.allow(
+        str(sender.id), cfg.rate_limit_per_hour, cfg.min_seconds_between_replies
+    ):
         LOG.info("تجاوز حد الردود: %s", sender.id)
         return
 
-    chat_key = f"business:{connection_id}" if connection_id else f"private:{sender.id}"
+    if is_group:
+        chat_key = f"group:{message.chat_id}"
+    elif connection_id:
+        chat_key = f"business:{connection_id}"
+    else:
+        chat_key = f"private:{sender.id}"
     history = store.history(chat_key, cfg.history_turns)
-    stickers = store.list_stickers() if store.count_stickers() else []
+    sticker_category = "groups" if is_group else "private"
+    stickers = (
+        store.list_stickers(category=sticker_category)
+        if store.count_stickers(sticker_category)
+        else []
+    )
 
     await show_typing(context, message)
     reply = generate_reply(cfg, history, text, media, stickers)
@@ -1325,6 +1487,8 @@ ADD_PACK_HINT = (
     "➕ إضافة حزمة ملصقات\n\n"
     "أرسل رابط الحزمة أو اسمها الحين (خلال ٥ دقايق) وأنا أستوردها كلها:\n"
     "https://t.me/addstickers/NAME\n\n"
+    "الافتراضي إنها تنضاف لتصنيف «خاص».\n"
+    "لتصنيف «مجموعات» اكتب: مجموعات https://t.me/addstickers/NAME\n\n"
     f"الحد {STICKER_LIMIT} ملصق، والمكرر ما ينحسب."
 )
 

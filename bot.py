@@ -113,7 +113,7 @@ class Config:
             max_reply_chars=max(40, _env_int("MAX_REPLY_CHARS", 300)),
             rate_limit_per_hour=max(1, _env_int("RATE_LIMIT_PER_HOUR", 20)),
             min_seconds_between_replies=max(0, _env_int("MIN_SECONDS_BETWEEN_REPLIES", 4)),
-            max_message_age_seconds=max(0, _env_int("MAX_MESSAGE_AGE_SECONDS", 180)),
+            max_message_age_seconds=max(0, _env_int("MAX_MESSAGE_AGE_SECONDS", 600)),
             http_timeout=max(5, _env_int("HTTP_TIMEOUT", 25)),
             temperature=_env_float("TEMPERATURE", 0.85),
             log_level=_env_str("LOG_LEVEL", "INFO").upper(),

@@ -810,7 +810,12 @@ async def send_panel(context: ContextTypes.DEFAULT_TYPE, message, store: Store) 
     connection_id = getattr(message, "business_connection_id", None)
     if connection_id:
         kwargs["business_connection_id"] = connection_id
-    await context.bot.send_message(**kwargs)
+    try:
+        sent = await context.bot.send_message(**kwargs)
+        LOG.info("اللوحة انرسلت: chat=%s msg=%s", kwargs["chat_id"], getattr(sent, "message_id", "?"))
+    except Exception as exc:  # noqa: BLE001
+        LOG.error("فشل إرسال اللوحة إلى chat=%s: %s", kwargs["chat_id"], exc, exc_info=exc)
+        raise
 
 
 async def edit_panel(query, store: Store, page: int = 0, view: str = "home") -> None:
@@ -1180,6 +1185,14 @@ async def maybe_reply(update: Update, context: ContextTypes.DEFAULT_TYPE, messag
 
     connection_id = getattr(message, "business_connection_id", None)
     text = message_text(message)
+    LOG.info(
+        "رسالة: user=%s chat=%s type=%s conn=%s نص=%r",
+        sender.id,
+        message.chat_id,
+        message.chat.type,
+        connection_id,
+        (text or "")[:60],
+    )
 
     if is_owner(cfg, store, sender.id, connection_id):
         if message.sticker and sticker_wait_active(store, sender.id):
@@ -1192,6 +1205,13 @@ async def maybe_reply(update: Update, context: ContextTypes.DEFAULT_TYPE, messag
             return
         if await handle_owner_commands(context, message, text, cfg, store):
             return
+        if text.startswith("/"):
+            LOG.info("أمر غير معروف من صاحب الحساب: %r", text[:60])
+            await send_reply(
+                context,
+                message,
+                "أمر غير معروف. الأوامر: /start /away /back /status /stickers /addsticker /addpack /delsticker",
+            )
         return
 
     if text.split("@")[0].lower() == "/id":
@@ -1317,7 +1337,16 @@ async def on_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if message is None or message.from_user is None:
         return
     connection_id = getattr(message, "business_connection_id", None)
+    LOG.info(
+        "أمر /start: user=%s chat=%s type=%s conn=%s owner_ids=%s",
+        message.from_user.id,
+        message.chat_id,
+        getattr(message.chat, "type", "?"),
+        connection_id,
+        sorted(cfg.owner_ids),
+    )
     if not is_owner(cfg, store, message.from_user.id, connection_id):
+        LOG.info("أمر /start من غير صاحب الحساب: %s", message.from_user.id)
         await send_reply(context, message, "هذا حساب فيه بوت ردود تلقائية. أرسل رسالتك عادي.")
         return
     await send_panel(context, message, store)
@@ -1486,6 +1515,11 @@ def main() -> None:
         )
 
     store = Store(cfg.db_path)
+    LOG.info(
+        "النسخة: panel+addpack-2 | owner_ids=%s | فلتر العمر=%ss",
+        sorted(cfg.owner_ids),
+        cfg.max_message_age_seconds,
+    )
     LOG.info(
         "بدء التشغيل | وضع الغياب حاليًا: %s | النموذج: %s | البديل: %s",
         "مفعّل" if store.is_away() else "موقوف",

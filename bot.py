@@ -822,6 +822,12 @@ def split_sticker_marker(text: str, count: int) -> tuple:
 
 
 FAST_MODEL = "gemini-3.1-flash-lite"
+WAKE_WORDS = ("فوفو",)
+_TASHKEEL_RE = re.compile(r"[\u064B-\u0652\u0670\u0640]")
+_AR_NORMALIZE = str.maketrans({
+    "أ": "ا", "إ": "ا", "آ": "ا", "ٱ": "ا",
+    "ى": "ي", "ة": "ه", "ؤ": "و", "ئ": "ي",
+})
 BACKUP_MODELS = (
     "gemini-3.5-flash-lite",
     "gemini-flash-lite-latest",
@@ -1119,10 +1125,27 @@ async def show_typing(context: ContextTypes.DEFAULT_TYPE, message) -> None:
         pass
 
 
+def normalize_arabic(text: str) -> str:
+    """توحيد بسيط للنص العربي لكشف كلمة النداء."""
+    low = _TASHKEEL_RE.sub("", text or "")
+    low = low.translate(_AR_NORMALIZE)
+    low = re.sub(r"[\u200c\u200d]", "", low)
+    low = re.sub(r"(.)\1{2,}", r"\1", low)
+    return low
+
+
+def has_wake_word(text: str) -> bool:
+    """هل ينادي المستخدم البوت باسمه (فوفو)؟ يعامل معاملة المنشن."""
+    norm = normalize_arabic(text)
+    return any(word in norm for word in WAKE_WORDS)
+
+
 def group_should_reply(message, bot_username: Optional[str], bot_id: Optional[int]) -> bool:
     """في المجموعات: نرد بس لما يُذكر البوت أو يُسأل سؤال."""
     text = message_text(message)
     low = (text or "").lower()
+    if has_wake_word(text):
+        return True
     if bot_username and f"@{bot_username.lower()}" in low:
         return True
     for entity in (getattr(message, "entities", None) or []):
@@ -1873,7 +1896,7 @@ async def maybe_reply(update: Update, context: ContextTypes.DEFAULT_TYPE, messag
     sticker_category = "groups" if is_group else "private"
 
     # ملصق بملصق: نرد بملصق من نفس التصنيف (المفضلة أولًا) بدون كلام
-    if owner and message.sticker is not None and sticker_send_allowed(store, message.chat_id):
+    if (owner or is_group) and message.sticker is not None and sticker_send_allowed(store, message.chat_id):
         row = pick_sticker(store, sticker_category)
         if row is not None and await send_sticker(context, message, row):
             store.add_history(chat_key, "customer", "[ملصق]")
@@ -1941,11 +1964,11 @@ async def maybe_reply(update: Update, context: ContextTypes.DEFAULT_TYPE, messag
 
     reply_text, sticker_index = split_sticker_marker(reply, len(stickers))
     sent_sticker = False
-    if sticker_index and owner:
-        # الملصقات في محادثة صاحب الحساب الخاصة فقط
+    if sticker_index and (owner or is_group):
+        # الخاص: تصنيف «خاص» · المجموعات: تصنيف «مجموعات» — ملصق واحد بالرد
         sent_sticker = await send_sticker(context, message, stickers[sticker_index - 1])
     elif sticker_index:
-        LOG.info("تجاهلنا ملصقًا في رد على %s (الملصقات للخاص فقط)", message.chat_id)
+        LOG.info("تجاهلنا ملصقًا في رد على %s (ملصقات الخاص/المجموعات فقط)", message.chat_id)
 
     if reply_text:
         try:
@@ -2175,7 +2198,7 @@ async def on_my_chat_member(update: Update, context: ContextTypes.DEFAULT_TYPE) 
                 chat_id=chat.id,
                 text=(
                     "أنا مساعد 👋\n"
-                    "ردّ على هذي الرسالة أو اكتب @ATRRTABOT وأرد عليك."
+                    "ردّ على هذي الرسالة أو اكتب @ATRRTABOT أو «فوفو» وأرد عليك."
                 ),
             )
             LOG.info("أرسلنا رسالة تعريف في المجموعة %s", chat.id)

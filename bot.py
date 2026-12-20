@@ -2565,8 +2565,12 @@ async def maybe_reply(update: Update, context: ContextTypes.DEFAULT_TYPE, messag
         if text.split("@")[0].lower() == "/id":
             await send_reply(context, message, f"آيديك في تيليجرام: {sender.id}")
             return
+        # أوامر التحكم من غير المالك: ما تنفّذ شي، وتنعامل ككلام عادي
         if text.startswith("/"):
-            return
+            LOG.info("أمر من غير المالك (%s) في %s — تجاهل التحكم", sender.id, message.chat_id)
+            text = text.lstrip("/").strip()
+            if not text:
+                return
         if not store.is_away():
             return
         # في المجموعات: نرد على كل رسالة (الحد الأدنى ٥ ثواني والسقف ٣٠/ساعة)
@@ -3025,6 +3029,9 @@ async def on_owner_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -
     if message is None or message.from_user is None:
         return
     if not is_owner(cfg, store, message.from_user.id):
+        # التحكم للمالك فقط: أمر أي شخص ثاني ينعامل ككلام عادي، وما يغيّر شي
+        LOG.info("أمر تحكم من غير المالك (%s) — نعامله ككلام عادي", message.from_user.id)
+        await maybe_reply(update, context, message)
         return
     await handle_owner_commands(context, message, message_text(message), cfg, store)
 
@@ -3459,7 +3466,7 @@ def main() -> None:
         store.count_stickers("groups"),
     )
     LOG.info(
-        "النسخة: panel+packs+fav-32 | owner_ids=%s | فلتر العمر=%ss | سلسلة النماذج=%s",
+        "النسخة: panel+packs+fav-33 | owner_ids=%s | فلتر العمر=%ss | سلسلة النماذج=%s",
         sorted(cfg.owner_ids),
         cfg.max_message_age_seconds,
         model_chain(cfg),

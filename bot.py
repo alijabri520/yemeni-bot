@@ -774,6 +774,25 @@ def pick_stickers(store: Store, category: str, count: int = 3) -> list:
     return (favorites + others)[: max(1, count)]
 
 
+STICKER_SEND_MIN_SECONDS = 3
+
+
+def sticker_send_allowed(store: Store, chat_id: int) -> bool:
+    """حد أدنى بين أوامر الملصقات في نفس المحادثة (حماية من التكرار)."""
+    key = f"sticker_send:{chat_id}"
+    raw = store.get(key)
+    now = time.time()
+    if raw:
+        try:
+            last = float(raw)
+        except ValueError:
+            last = 0.0
+        if now - last < STICKER_SEND_MIN_SECONDS:
+            return False
+    store.set(key, f"{now:.3f}")
+    return True
+
+
 def pick_sticker(store: Store, category: str) -> Optional[tuple]:
     """يختار ملصقًا من التصنيف: المفضلة أولًا، وإلا أي ملصق منه."""
     rows = store.list_stickers(category=category)
@@ -1355,6 +1374,12 @@ async def describe_media(context: ContextTypes.DEFAULT_TYPE, message) -> dict:
 
 
 async def send_sticker(context: ContextTypes.DEFAULT_TYPE, message, row) -> bool:
+    if getattr(message, "business_connection_id", None):
+        LOG.warning(
+            "منعنا إرسال ملصق داخل محادثة Business (chat=%s) — الملصقات للخاص مع البوت فقط",
+            getattr(message, "chat_id", "?"),
+        )
+        return False
     sticker_id = row[1] or row[2]
     kwargs = {"chat_id": message.chat_id, "sticker": sticker_id}
     connection_id = getattr(message, "business_connection_id", None)
@@ -1741,6 +1766,14 @@ async def maybe_reply(update: Update, context: ContextTypes.DEFAULT_TYPE, messag
         (text or "")[:60],
     )
 
+    # صاحب الحساب نفسه يكتب داخل محادثة Business مع شخص آخر → ما نرد إطلاقًا
+    if connection_id and is_owner(cfg, store, sender.id):
+        LOG.info(
+            "رسالة من صاحب الحساب داخل محادثة Business (chat=%s) — تجاهل تام",
+            message.chat_id,
+        )
+        return
+
     owner = is_owner(cfg, store, sender.id, connection_id) and not is_group
     if owner:
         if message.sticker and sticker_wait_active(store, sender.id):
@@ -1829,7 +1862,7 @@ async def maybe_reply(update: Update, context: ContextTypes.DEFAULT_TYPE, messag
     sticker_category = "groups" if is_group else "private"
 
     # ملصق بملصق: نرد بملصق من نفس التصنيف (المفضلة أولًا) بدون كلام
-    if message.sticker is not None:
+    if owner and message.sticker is not None and sticker_send_allowed(store, message.chat_id):
         row = pick_sticker(store, sticker_category)
         if row is not None and await send_sticker(context, message, row):
             store.add_history(chat_key, "customer", "[ملصق]")
@@ -1838,7 +1871,7 @@ async def maybe_reply(update: Update, context: ContextTypes.DEFAULT_TYPE, messag
             return
 
     # طلب بالكلام: «أرسل ملصق» → من تصنيف خاص (أو رد صريح لو ما فيه ملصقات)
-    if text and wants_sticker(text):
+    if owner and text and wants_sticker(text) and sticker_send_allowed(store, message.chat_id):
         row = pick_sticker(store, DEFAULT_STICKER_CATEGORY)
         if row is not None and await send_sticker(context, message, row):
             store.add_history(chat_key, "customer", text)
@@ -1852,8 +1885,11 @@ async def maybe_reply(update: Update, context: ContextTypes.DEFAULT_TYPE, messag
         LOG.info("طلب ملصق وما في ملصقات محفوظة (%s)", sender.id)
         return
 
-    # «اكثر» / «زود» / «هات غيرها» → ٣ ملصقات إضافية من نفس التصنيف
-    if text and wants_more_stickers(text):
+    # «اكثر» / «زود» / «هات غيرها» → ملصقات إضافية من نفس التصنيف
+    if owner and text and wants_more_stickers(text):
+        if not sticker_send_allowed(store, message.chat_id):
+            LOG.info("حد إرسال الملصقات: تجاهل طلب إضافي في %s", message.chat_id)
+            return
         extra = pick_stickers(store, sticker_category, 3)
         sent_count = 0
         for row in extra:

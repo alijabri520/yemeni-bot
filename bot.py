@@ -172,6 +172,12 @@ CREATE TABLE IF NOT EXISTS stickers (
     category TEXT DEFAULT 'private',
     favorite INTEGER DEFAULT 0
 );
+CREATE TABLE IF NOT EXISTS custom_emojis (
+    custom_emoji_id TEXT PRIMARY KEY,
+    emoji TEXT,
+    pack TEXT,
+    ts INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS connections (
     connection_id TEXT PRIMARY KEY,
     user_id TEXT,
@@ -527,6 +533,35 @@ class Store:
     def count_favorites(self, category: Optional[str] = None) -> int:
         return len(self.favorites(category))
 
+    # --- الإيموجي المخصص (بريميوم) ---
+    def add_custom_emoji(self, custom_emoji_id: str, emoji: str, pack: str = "") -> bool:
+        if not custom_emoji_id:
+            return False
+        with self._lock, self._conn:
+            cur = self._conn.execute(
+                "INSERT OR IGNORE INTO custom_emojis(custom_emoji_id, emoji, pack, ts) VALUES(?, ?, ?, ?)",
+                (str(custom_emoji_id), emoji or "", pack or "", int(time.time())),
+            )
+            added = cur.rowcount > 0
+        if added:
+            self._notify()
+        return added
+
+    def custom_emojis(self, pack: Optional[str] = None) -> list:
+        sql = "SELECT custom_emoji_id, emoji, pack FROM custom_emojis"
+        params: tuple = ()
+        if pack:
+            sql += " WHERE pack = ?"
+            params = (pack,)
+        sql += " ORDER BY rowid"
+        with self._lock:
+            return self._conn.execute(sql, params).fetchall()
+
+    def count_custom_emojis(self) -> int:
+        with self._lock:
+            row = self._conn.execute("SELECT COUNT(*) FROM custom_emojis").fetchone()
+        return int(row[0]) if row else 0
+
     def delete_sticker_by_id(self, sticker_id: int) -> bool:
         with self._lock, self._conn:
             cur = self._conn.execute("DELETE FROM stickers WHERE id = ?", (sticker_id,))
@@ -578,6 +613,10 @@ class Store:
             "version": 1,
             "saved_at": int(time.time()),
             "away": self.is_away(),
+            "custom_emojis": [
+                {"custom_emoji_id": row[0], "emoji": row[1] or "", "pack": row[2] or ""}
+                for row in self.custom_emojis()
+            ],
             "stickers": [
                 {
                     "file_id": row[1],
@@ -597,6 +636,11 @@ class Store:
             return 0
         if "away" in state:
             self.set("away", "1" if state.get("away") else "0")
+        for item in state.get("custom_emojis") or []:
+            if isinstance(item, dict) and item.get("custom_emoji_id"):
+                self.add_custom_emoji(
+                    str(item["custom_emoji_id"]), item.get("emoji") or "", item.get("pack") or ""
+                )
         added = 0
         for item in state.get("stickers") or []:
             if not isinstance(item, dict):
@@ -897,6 +941,28 @@ def pick_favorite_sticker(store: Store, chat_id, mood: Optional[str] = None) -> 
     row = random.choice(pool)
     store.set(key, str(row[0]))
     return row
+
+
+def pick_custom_emoji(store: Store, chat_id, mood: Optional[str] = None) -> Optional[tuple]:
+    """إيموجي بريميوم من الحزمة يناسب نبرة الرد. يرجع (custom_emoji_id, emoji)."""
+    rows = store.custom_emojis()
+    if not rows:
+        return None
+    key = f"last_custom:{chat_id}"
+    last = store.get(key)
+    mood_rows = rows
+    if mood and mood != "neutral":
+        matched = [row for row in rows if mood_of_emoji(row[1]) == mood]
+        if matched:
+            mood_rows = matched
+    elif mood == "neutral":
+        calm = [row for row in rows if mood_of_emoji(row[1]) in ("neutral", "unknown")]
+        if calm:
+            mood_rows = calm
+    pool = [row for row in mood_rows if str(row[0]) != str(last)] or mood_rows
+    row = random.choice(pool)
+    store.set(key, str(row[0]))
+    return (row[0], row[1] or "🙂")
 
 
 async def send_favorite_sticker_after_reply(
@@ -1262,8 +1328,24 @@ def message_age_seconds(message) -> float:
         return 0.0
 
 
-async def send_reply(context: ContextTypes.DEFAULT_TYPE, message, text: str) -> None:
+async def send_reply(
+    context: ContextTypes.DEFAULT_TYPE, message, text: str,
+    custom_emoji: Optional[tuple] = None,
+) -> None:
+    kwargs_entities = None
+    if custom_emoji and text:
+        # إيموجي بريميوم داخل النص: رمز بديل مربوط بـ custom_emoji_id
+        ceid, placeholder = custom_emoji
+        text = f"{text.rstrip()} {placeholder}"
+        offset = len(text[: -len(placeholder)].encode("utf-16-le")) // 2
+        length = len(placeholder.encode("utf-16-le")) // 2
+        kwargs_entities = [
+            {"type": "custom_emoji", "offset": offset, "length": length,
+             "custom_emoji_id": str(ceid)}
+        ]
     kwargs = {"chat_id": message.chat_id, "text": text}
+    if kwargs_entities:
+        kwargs["entities"] = kwargs_entities
     connection_id = getattr(message, "business_connection_id", None)
     if connection_id:
         kwargs["business_connection_id"] = connection_id
@@ -1840,10 +1922,19 @@ async def import_emoji_pack(
     if not items:
         return f"الحزمة {name} ما فيها عناصر."
 
+    already_imported = store.get(f"custom_imported:{name}") == "1"
     added = 0
     failed = 0
+    saved_custom = 0
     for sticker in items:
         try:
+            custom_id = getattr(sticker, "custom_emoji_id", None)
+            if custom_id and store.add_custom_emoji(
+                str(custom_id), getattr(sticker, "emoji", "") or "", name
+            ):
+                saved_custom += 1
+            if already_imported:
+                continue
             file = await context.bot.get_file(sticker.file_id)
             data = await file.download_as_bytearray()
             sent = await context.bot.send_sticker(chat_id=chat_id, sticker=bytes(data))
@@ -1851,6 +1942,9 @@ async def import_emoji_pack(
             if new_sticker is None:
                 failed += 1
                 continue
+            custom_id = getattr(sticker, "custom_emoji_id", None)
+            if custom_id:
+                store.add_custom_emoji(str(custom_id), getattr(sticker, "emoji", "") or "", name)
             new_id = store.add_sticker(
                 new_sticker.file_id,
                 getattr(new_sticker, "file_unique_id", None),
@@ -1869,11 +1963,17 @@ async def import_emoji_pack(
             failed += 1
             LOG.warning("تعذر تحويل عنصر إيموجي %s: %s", getattr(sticker, "custom_emoji_id", "?"), exc)
             await asyncio.sleep(0.5)
+    store.set(f"custom_imported:{name}", "1")
     LOG.info(
-        "حزمة إيموجي %s: انضاف %s ملصق، فشل %s، تصنيف=%s مميز=%s",
-        name, added, failed, category, favorite,
+        "حزمة إيموجي %s: انضاف %s ملصق، فشل %s، إيموجي بريميوم جديد %s (المجموع %s)، تصنيف=%s مميز=%s",
+        name, added, failed, saved_custom, store.count_custom_emojis(), category, favorite,
     )
-    lines = [f"حزمة إيموجي {name} ({category_label(category)}): انضاف {added} ملصق قابل للإرسال."]
+    lines = [f"تم تحويل الحزمة إلى ملصقات مميزة ✅ ({name} · {category_label(category)})"]
+    lines.append(
+        f"إيموجي بريميوم محفوظ: {store.count_custom_emojis()} — ينرسل داخل نص الردود."
+    )
+    if added:
+        lines.append(f"وانضاف {added} ملصق قابل للإرسال.")
     if failed:
         lines.append(f"تعذّر تحويل {failed} عنصر.")
     if favorite and added:
@@ -2561,11 +2661,20 @@ async def maybe_reply(update: Update, context: ContextTypes.DEFAULT_TYPE, messag
         LOG.info("تجاهلنا ملصقًا في رد على %s (ملصقات الخاص/المجموعات فقط)", message.chat_id)
 
     if reply_text:
+        # إيموجي بريميوم من الحزمة داخل نص الرد (خاص ومجموعات، بدون Business)
+        custom_emoji = None
+        if (owner or is_group) and not getattr(message, "business_connection_id", None):
+            custom_emoji = pick_custom_emoji(store, message.chat_id, classify_mood(reply_text))
         try:
-            await send_reply(context, message, reply_text)
+            await send_reply(context, message, reply_text, custom_emoji=custom_emoji)
         except Exception as exc:  # noqa: BLE001
             LOG.error("فشل إرسال الرد (%s): %s", message.message_id, exc)
             return
+        if custom_emoji:
+            LOG.info(
+                "إيموجي بريميوم في الرد: chat=%s id=%s نبرة=%s",
+                message.chat_id, custom_emoji[0], classify_mood(reply_text),
+            )
     elif not sent_sticker:
         LOG.warning("رد فاضي بعد التنظيف للرسالة %s", message.message_id)
         return
@@ -2637,9 +2746,10 @@ class StateSync:
             state = json.loads(raw)
             added = self.store.import_state(state)
             LOG.info(
-                "استعدنا الحالة من GitHub: انضاف %s ملصق (المجموع %s) | وضع الغياب: %s",
+                "استعدنا الحالة من GitHub: انضاف %s ملصق (المجموع %s) | إيموجي بريميوم: %s | وضع الغياب: %s",
                 added,
                 self.store.count_stickers(),
+                self.store.count_custom_emojis(),
                 "مفعّل" if self.store.is_away() else "موقوف",
             )
             return True
@@ -3246,7 +3356,7 @@ def main() -> None:
         store.count_stickers("groups"),
     )
     LOG.info(
-        "النسخة: panel+packs+fav-28 | owner_ids=%s | فلتر العمر=%ss | سلسلة النماذج=%s",
+        "النسخة: panel+packs+fav-29 | owner_ids=%s | فلتر العمر=%ss | سلسلة النماذج=%s",
         sorted(cfg.owner_ids),
         cfg.max_message_age_seconds,
         model_chain(cfg),

@@ -493,6 +493,19 @@ class Store:
                 ).fetchone()
         return row
 
+    def favorite_pack(self, set_name: str, category: Optional[str] = None) -> int:
+        """يعلّم كل ملصقات حزمة كمفضلة. يرجع عدد اللي انعلّم."""
+        if not set_name:
+            return 0
+        sql = "UPDATE stickers SET favorite = 1 WHERE set_name = ?"
+        params = [set_name]
+        if category:
+            sql += " AND COALESCE(category, 'private') = ?"
+            params.append(category)
+        with self._lock, self._conn:
+            cursor = self._conn.execute(sql, tuple(params))
+            return cursor.rowcount or 0
+
     def toggle_favorite(self, sticker_id: int) -> Optional[int]:
         with self._lock, self._conn:
             row = self._conn.execute(
@@ -651,7 +664,10 @@ SYSTEM_PROMPT_TEMPLATE = """أنت تكتب ردودًا قصيرة نيابة �
 - اللهجة اليمنية الصنعانية دايمًا، وممنوع الفصحى تمامًا: حتى لو الطرف الآخر كتب بالفصحى أو رسمي أو بطريقة جافة، رد بلهجة يمنية.
 - لهجة الشارع اليمنية الخشنة مسموحة: مزح ثقيل، تنكيت، ورد المزح بمزح — بحدود.
 - مسموح تمزح بألفاظ مثل: يا كلب، يا حمار، يا ثور، يا بنيري، يا راس البقر، يا مجنون، يا دوب — بشرط تكون مزح وضحك، مو إهانة.
-- كل شتيمة تاخذ رد بشتيمة مختلفة من نفس النوع والمستوى وبنفس اللهجة — مو أول وحدة بس، ومو نفس الكلمة.
+- الشتيمة فقط لما الرسالة فيها سبة حقيقية موجّهة لك أو لصاحب الحساب. عند الشك: ما تسب — رد عادي.
+- التنبيه أو العتاب («لا تغلط»، «خلاص»، «بطل سب»، «لا تنسى») = رد عادي بلا أي سب.
+- الكلام الودي («احبك»، «مشتاق»، «وحشتني»، «تسلم») = رد ودي بلا تغلّظ ولا تنكيت جارح.
+- لما تكون سبة حقيقية: رد بشتيمة مختلفة من نفس النوع والمستوى وبنفس اللهجة — مو أول وحدة بس، ومو نفس الكلمة.
 - ممنوع تعيد نفس كلمة الشتيمة، وممنوع كلمة «مثلك» في الرد.
 - نوع الشتيمة يحدد نوع الرد: عن الشكل ← رد عن شكله، عن العقل ← رد عن عقله، عن الأم أو الأهل ← رد من نفس النوع بحدود المزح وبلا قذف صريح، عن الحيوانات (كلب/حمار/خروف/جزمه) ← حيوان أو أداة ثانية بنفس الوزن.
 - الحكم على الشتيمة من سياق الرسالة، مو من كلمة في قائمة. أي سبة — كلمة جديدة، أو سخرية، أو تعريض، أو تشبيه جارح — تعامل معاملة الشتيمة ورد على قدرها بنفس المستوى.
@@ -1251,7 +1267,7 @@ def message_text(message) -> str:
     return (message.text or message.caption or "").strip()
 
 
-PANEL_PER_PAGE = 24
+PANEL_PER_PAGE = 8  # ٥–٨ ملصقات بالصفحة مع معاينة مرئية
 
 
 def panel_text(store: Store) -> str:
@@ -1279,7 +1295,15 @@ def panel_keyboard() -> InlineKeyboardMarkup:
             InlineKeyboardButton("⭐ المفضلة", callback_data="panel:favs"),
             InlineKeyboardButton("➕ إضافة حزمة", callback_data="panel:addpack"),
         ],
+        [
+            InlineKeyboardButton("⭐ إضافة حزمة مميزة", callback_data="panel:addpackfav"),
+        ],
     ])
+
+
+def sticker_positions(store: Store) -> dict:
+    """خريطة id → الرقم العالمي (نفس ترقيم /stickers و/fav رقم و/delsticker رقم)."""
+    return {row[0]: index + 1 for index, row in enumerate(store.list_stickers())}
 
 
 def stickers_text(store: Store, page: int = 0, category: Optional[str] = None) -> str:
@@ -1310,40 +1334,32 @@ def stickers_text(store: Store, page: int = 0, category: Optional[str] = None) -
         f"{head} — صفحة {page + 1} من {pages}\n"
         f"خاص: {store.count_stickers('private')} · مجموعات: {store.count_stickers('groups')}"
         f" · مميزة: {store.count_favorites()}\n\n"
-        "زر الملصق يعرضه، 🗑 يحذفه، و⭐ يعلّمه كمفضل (البوت يفضّله بالرد)."
+        "أرسلت لك ملصقات هذي الصفحة فوق، وكل واحد قبله رقمه.\n"
+        "الأزرار: ☆/⭐ نجمة = علّم كمفضل · 👁 شخص = عرض · 🗑 حذف = يحذفه.\n"
+        "ونفس الرقم يشتغل بالأوامر: /fav 12 و /delsticker 12."
     )
 
 
 def stickers_keyboard(store: Store, page: int = 0, category: Optional[str] = None) -> InlineKeyboardMarkup:
     rows = store.list_stickers(category=category)
+    positions = sticker_positions(store)
     total = len(rows)
     pages = max(1, (total + PANEL_PER_PAGE - 1) // PANEL_PER_PAGE)
     page = max(0, min(page, pages - 1))
     chunk = rows[page * PANEL_PER_PAGE:(page + 1) * PANEL_PER_PAGE]
+    cat_key = category or "all"
 
     keyboard = []
-    preview_row = []
-    for offset, row in enumerate(chunk):
-        number = page * PANEL_PER_PAGE + offset + 1
-        preview_row.append(
-            InlineKeyboardButton(f"{number} {row[3] or '🙂'}", callback_data=f"stk:{row[0]}")
-        )
-        if len(preview_row) == 4:
-            keyboard.append(preview_row)
-            preview_row = []
-    if preview_row:
-        keyboard.append(preview_row)
-
-    cat_key = category or "all"
-    delete_row = []
-    for offset, row in enumerate(chunk):
-        number = page * PANEL_PER_PAGE + offset + 1
-        delete_row.append(InlineKeyboardButton(f"🗑 {number}", callback_data=f"del:{row[0]}:{cat_key}"))
-        if len(delete_row) == 4:
-            keyboard.append(delete_row)
-            delete_row = []
-    if delete_row:
-        keyboard.append(delete_row)
+    for row in chunk:
+        number = positions.get(row[0], 0)
+        marked = len(row) > 6 and row[6]
+        keyboard.append([
+            InlineKeyboardButton(
+                ("⭐" if marked else "☆") + f" نجمة {number}", callback_data=f"fav:{row[0]}:{cat_key}"
+            ),
+            InlineKeyboardButton(f"👁 شخص {number}", callback_data=f"stk:{row[0]}"),
+            InlineKeyboardButton(f"🗑 حذف {number}", callback_data=f"del:{row[0]}:{cat_key}"),
+        ])
 
     nav = []
     if page > 0:
@@ -1353,26 +1369,42 @@ def stickers_keyboard(store: Store, page: int = 0, category: Optional[str] = Non
     if nav:
         keyboard.append(nav)
 
-    favorite_row = []
-    for offset, row in enumerate(chunk):
-        number = page * PANEL_PER_PAGE + offset + 1
-        marked = len(row) > 6 and row[6]
-        favorite_row.append(
-            InlineKeyboardButton(
-                ("⭐" if marked else "☆") + f" {number}", callback_data=f"fav:{row[0]}:{cat_key}"
-            )
-        )
-        if len(favorite_row) == 4:
-            keyboard.append(favorite_row)
-            favorite_row = []
-    if favorite_row:
-        keyboard.append(favorite_row)
-
     keyboard.append([
         InlineKeyboardButton("➕ إضافة حزمة", callback_data="panel:addpack"),
         InlineKeyboardButton("🏠 رجوع", callback_data="panel:home"),
     ])
     return InlineKeyboardMarkup(keyboard)
+
+
+async def send_sticker_page(
+    context: ContextTypes.DEFAULT_TYPE, message, store: Store, page: int = 0,
+    category: Optional[str] = None,
+) -> None:
+    """يرسل ملصقات الصفحة نفسها كرسائل، وكل واحد قبله رقمه."""
+    rows = store.list_stickers(category=category)
+    positions = sticker_positions(store)
+    pages = max(1, (len(rows) + PANEL_PER_PAGE - 1) // PANEL_PER_PAGE)
+    page = max(0, min(page, pages - 1))
+    chunk = rows[page * PANEL_PER_PAGE:(page + 1) * PANEL_PER_PAGE]
+    connection_id = getattr(message, "business_connection_id", None)
+    sent = 0
+    for row in chunk:
+        number = positions.get(row[0], 0)
+        try:
+            text_kwargs = {"chat_id": message.chat_id, "text": f"رقم {number}"}
+            sticker_kwargs = {"chat_id": message.chat_id, "sticker": row[1] or row[2]}
+            if connection_id:
+                text_kwargs["business_connection_id"] = connection_id
+                sticker_kwargs["business_connection_id"] = connection_id
+            await context.bot.send_message(**text_kwargs)
+            await context.bot.send_sticker(**sticker_kwargs)
+            sent += 1
+        except Exception as exc:  # noqa: BLE001
+            LOG.warning("تعذر إرسال معاينة الملصق %s: %s", row[0], exc)
+    LOG.info(
+        "معاينة ملصقات: chat=%s صفحة %s/%s تصنيف=%s أرسلنا=%s",
+        message.chat_id, page + 1, pages, category or "all", sent,
+    )
 
 
 FAVS_PER_PAGE = 12
@@ -1686,6 +1718,14 @@ def set_pack_wait(store: Store, user_id: int, active: bool, category: str = "") 
     store.set(f"pack_wait_cat:{user_id}", category if active else "")
 
 
+def set_pack_wait_favorite(store: Store, user_id: int, favorite: bool) -> None:
+    store.set(f"pack_wait_fav:{user_id}", "1" if favorite else "")
+
+
+def pack_wait_favorite(store: Store, user_id: int) -> bool:
+    return store.get(f"pack_wait_fav:{user_id}") == "1"
+
+
 def pack_wait_category(store: Store, user_id: int) -> str:
     category = store.get(f"pack_wait_cat:{user_id}") or DEFAULT_STICKER_CATEGORY
     return category if category in STICKER_CATEGORIES else DEFAULT_STICKER_CATEGORY
@@ -1708,6 +1748,7 @@ async def import_pack(
     argument: str,
     added_by: str,
     category: str = DEFAULT_STICKER_CATEGORY,
+    favorite: bool = False,
 ) -> str:
     """يستورد حزمة ملصقات كاملة (حد ١٢٠ للحزمة و٣٠٠ إجمالي) داخل تصنيف."""
     if category not in STICKER_CATEGORIES:
@@ -1759,6 +1800,9 @@ async def import_pack(
     kinds_text = "، ".join(f"{k} {v}" for k, v in kinds.items() if v)
     if kinds_text:
         lines.append("الأنواع: " + kinds_text + ".")
+    if favorite:
+        marked = store.favorite_pack(pack_name, category)
+        lines.append(f"وعلّمتها مميزة: {marked} ملصق ⭐ (المميزة الحالية: {store.count_favorites()}).")
     lines.append(
         f"المجموع الحالي: {store.count_stickers()} ملصق "
         f"(خاص {store.count_stickers('private')} · مجموعات {store.count_stickers('groups')}). "
@@ -1826,8 +1870,17 @@ async def handle_owner_commands(
                 "لحزم المجموعات: اكتب «مجموعات» قبل الرابط — والافتراضي «خاص».",
             )
             return True
-        category, pack_arg = parse_pack_argument(argument)
-        reply = await import_pack(context, store, pack_arg, str(message.from_user.id), category)
+        favorite = False
+        lowered = argument.strip()
+        for word_fav in ("مميز", "مفضلة", "مفضله", "fav", "favorite"):
+            if lowered.lower().startswith(word_fav):
+                favorite = True
+                lowered = lowered[len(word_fav):].strip()
+                break
+        category, pack_arg = parse_pack_argument(lowered)
+        reply = await import_pack(
+            context, store, pack_arg, str(message.from_user.id), category, favorite
+        )
         await send_reply(context, message, reply)
         return True
 
@@ -2027,10 +2080,12 @@ async def maybe_reply(update: Update, context: ContextTypes.DEFAULT_TYPE, messag
                 return
             if category == DEFAULT_STICKER_CATEGORY:
                 category = chosen
+            favorite = pack_wait_favorite(store, sender.id)
+            set_pack_wait_favorite(store, sender.id, False)
             await send_reply(
                 context,
                 message,
-                await import_pack(context, store, pack_arg, str(sender.id), category),
+                await import_pack(context, store, pack_arg, str(sender.id), category, favorite),
             )
             return
         if await handle_owner_commands(context, message, text, cfg, store):
@@ -2554,6 +2609,7 @@ async def on_panel_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) 
             category = parts[3]
         await query.answer()
         await edit_panel(query, store, page=page, view="stickers", category=category)
+        await send_sticker_page(context, query.message, store, page, category)
         return
 
     if data == "panel:addpack":
@@ -2579,11 +2635,57 @@ async def on_panel_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) 
             )
         return
 
+    if data == "panel:addpackfav":
+        await query.answer()
+        markup = InlineKeyboardMarkup([
+            [
+                InlineKeyboardButton("خاص 👤", callback_data="packcatfav:private"),
+                InlineKeyboardButton("مجموعات 👥", callback_data="packcatfav:groups"),
+            ],
+            [InlineKeyboardButton("🏠 رجوع", callback_data="panel:home")],
+        ])
+        text = (
+            "⭐ إضافة حزمة مميزة\n\nوين تنضاف الحزمة؟\n"
+            "خاص 👤 = محادثاتك الخاصة · مجموعات 👥 = ردود المجموعات\n"
+            "(كل ملصقات الحزمة تنعلّم مميزة)"
+        )
+        try:
+            await query.edit_message_text(text, reply_markup=markup)
+        except Exception:  # noqa: BLE001
+            await context.bot.send_message(
+                chat_id=query.message.chat_id,
+                text="⭐ وين تنضاف الحزمة المميزة؟ خاص 👤 أو مجموعات 👥",
+                reply_markup=markup,
+            )
+        return
+
+    if data.startswith("packcatfav:"):
+        category = data.split(":", 1)[1]
+        if category not in STICKER_CATEGORIES:
+            category = DEFAULT_STICKER_CATEGORY
+        set_pack_wait(store, query.from_user.id, True, category)
+        set_pack_wait_favorite(store, query.from_user.id, True)
+        await query.answer(f"مميزة · {category_label(category)}")
+        kwargs = {
+            "chat_id": query.message.chat_id,
+            "text": (
+                f"⭐ حزمة مميزة — تصنيف {category_label(category)}\n\n"
+                "أرسل رابط الحزمة أو اسمها الحين (خلال ٥ دقايق):\n"
+                "https://t.me/addstickers/NAME\n\n"
+                "أضيفها كلها وأعلّم كل ملصقاتها مميزة."
+            ),
+        }
+        if connection_id:
+            kwargs["business_connection_id"] = connection_id
+        await context.bot.send_message(**kwargs)
+        return
+
     if data.startswith("packcat:"):
         category = data.split(":", 1)[1]
         if category not in STICKER_CATEGORIES:
             category = DEFAULT_STICKER_CATEGORY
         set_pack_wait(store, query.from_user.id, True, category)
+        set_pack_wait_favorite(store, query.from_user.id, False)
         await query.answer(f"تصنيف {category_label(category)}")
         kwargs = {
             "chat_id": query.message.chat_id,
@@ -2835,7 +2937,7 @@ def main() -> None:
         store.count_stickers("groups"),
     )
     LOG.info(
-        "النسخة: panel+packs+fav-18 | owner_ids=%s | فلتر العمر=%ss | سلسلة النماذج=%s",
+        "النسخة: panel+packs+fav-21 | owner_ids=%s | فلتر العمر=%ss | سلسلة النماذج=%s",
         sorted(cfg.owner_ids),
         cfg.max_message_age_seconds,
         model_chain(cfg),

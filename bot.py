@@ -15,6 +15,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import json
 import logging
@@ -2644,34 +2645,48 @@ def build_application(cfg: Config, store: Store, sync: "StateSync") -> Applicati
 def run_polling_forever(
     cfg: Config, store: Store, sync: "StateSync", application: Application
 ) -> None:
-    """polling مع إعادة تشغيل: تعارض getUpdates أو خطأ شبكة ما يوقف البوت."""
-    attempt = 0
+    """polling مع إعادة تشغيل تلقائي.
+
+    - إذا وقف بعد ما اشتغل أكثر من دقيقة: هذا إيقاف نشر (SIGTERM) → ننتهي بهدوء.
+    - إذا وقف بسرعة (تعارض getUpdates وقت النشر، أو خطأ شبكة): نعيد التشغيل
+      بـ event loop جديد، وبعد ٣ محاولات ننهي العملية عشان Render يعيد تشغيل الخدمة
+      بدل ما يبقى البوت ميت والخدمة شغالة.
+    """
+    failures = 0
     while True:
+        started = time.time()
         try:
+            loop = asyncio.new_event_loop()
+            asyncio.set_event_loop(loop)
             application.run_polling(
-                allowed_updates=Update.ALL_TYPES, drop_pending_updates=False
+                allowed_updates=Update.ALL_TYPES,
+                drop_pending_updates=False,
+                close_loop=False,
             )
-            LOG.warning("توقف polling — نعيد التشغيل بعد ٣ ثواني")
-            time.sleep(3)
+            LOG.warning("توقف polling")
         except Conflict:
-            attempt += 1
-            wait = min(60, 5 * attempt)
-            LOG.warning(
-                "تعارض getUpdates (نسخة ثانية تشتغل) — محاولة %s، ننتظر %s ثانية",
-                attempt,
-                wait,
-            )
-            time.sleep(wait)
+            LOG.warning("تعارض getUpdates (نسخة ثانية من البوت تشتغل)")
         except Exception as exc:  # noqa: BLE001
-            attempt += 1
-            wait = min(60, 5 * attempt)
-            LOG.error("توقف polling: %s — نعيد بعد %s ثانية", exc, wait)
-            time.sleep(wait)
+            LOG.error("توقف polling: %s", exc)
+
+        lived = time.time() - started
+        if lived > 60:
+            LOG.info("اشتغل البوت %.0f ثانية قبل التوقف — هذا إيقاف نشر، ننتهي", lived)
+            os._exit(0)
+
+        failures += 1
+        if failures >= 3:
+            LOG.error(
+                "فشل تشغيل polling %s مرات — ننهي العملية عشان Render يعيد التشغيل",
+                failures,
+            )
+            os._exit(1)
+        time.sleep(5 if failures == 1 else 10)
         try:
             application = build_application(cfg, store, sync)
         except Exception as exc:  # noqa: BLE001
             LOG.error("تعذر بناء التطبيق من جديد: %s", exc)
-            time.sleep(10)
+            time.sleep(5)
 
 
 def main() -> None:
@@ -2698,7 +2713,7 @@ def main() -> None:
         store.count_stickers("groups"),
     )
     LOG.info(
-        "النسخة: panel+packs+fav-6 | owner_ids=%s | فلتر العمر=%ss | سلسلة النماذج=%s",
+        "النسخة: panel+packs+fav-8 | owner_ids=%s | فلتر العمر=%ss | سلسلة النماذج=%s",
         sorted(cfg.owner_ids),
         cfg.max_message_age_seconds,
         model_chain(cfg),

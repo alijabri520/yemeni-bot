@@ -961,27 +961,43 @@ def sendable_rows(rows: list) -> list:
     return out
 
 
+STICKER_RECENT_WINDOW = 10  # آخر ١٠ ملصقات مرسلة في نفس المحادثة ما تتكرر
+
+
+def recent_sticker_ids(store: Store, chat_id) -> list:
+    try:
+        data = json.loads(store.get(f"recent_stickers:{chat_id}") or "[]")
+        return [str(x) for x in data] if isinstance(data, list) else []
+    except ValueError:
+        return []
+
+
+def remember_sticker(store: Store, chat_id, sticker_id) -> None:
+    ids = recent_sticker_ids(store, chat_id)
+    ids.append(str(sticker_id))
+    store.set(f"recent_stickers:{chat_id}", json.dumps(ids[-STICKER_RECENT_WINDOW:]))
+
+
 def pick_favorite_sticker(store: Store, chat_id, mood: Optional[str] = None) -> Optional[tuple]:
-    """ملصق مميز يناسب نبرة الرد، وما يكرر نفسه مرتين ورا بعض."""
+    """ملصق مميز يناسب النبرة، وما يتكرر خلال آخر ١٠ ملصقات في نفس المحادثة."""
     rows = sendable_rows(store.favorites())
     if not rows:
         return None
-    key = f"last_sticker:{chat_id}"
-    last = store.get(key)
-    # النبرة أولًا: نضيّق لمميزات نفس النبرة، وإلا كل المميزة
-    mood_rows = rows
+    recent = set(recent_sticker_ids(store, chat_id))
+    fresh = [row for row in rows if str(row[0]) not in recent]
+    if not fresh:
+        return None
+    mood_rows = fresh
     if mood and mood != "neutral":
-        matched = [row for row in rows if mood_of_emoji(row[3]) == mood]
+        matched = [row for row in fresh if mood_of_emoji(row[3]) == mood]
         if matched:
             mood_rows = matched
     elif mood == "neutral":
-        calm = [row for row in rows if mood_of_emoji(row[3]) in ("neutral", "unknown")]
+        calm = [row for row in fresh if mood_of_emoji(row[3]) in ("neutral", "unknown")]
         if calm:
             mood_rows = calm
-    # وبعدها نستثني آخر ملصق انرسل، إلا لو ما بقى غيره في نفس النبرة
-    pool = [row for row in mood_rows if str(row[0]) != str(last)] or mood_rows
-    row = random.choice(pool)
-    store.set(key, str(row[0]))
+    row = random.choice(mood_rows)
+    remember_sticker(store, chat_id, row[0])
     return row
 
 
@@ -2762,7 +2778,23 @@ async def maybe_reply(update: Update, context: ContextTypes.DEFAULT_TYPE, messag
     )
     sent_sticker = False
     if sticker_index and sticker_allowed:
-        sent_sticker = await send_sticker(context, message, stickers[sticker_index - 1])
+        chosen = stickers[sticker_index - 1]
+        recent = set(recent_sticker_ids(store, message.chat_id))
+        if str(chosen[0]) in recent:
+            category = "groups" if is_group else DEFAULT_STICKER_CATEGORY
+            options = [
+                row for row in sendable_rows(store.list_stickers(category=category))
+                if str(row[0]) not in recent
+            ]
+            chosen = random.choice(options) if options else None
+            LOG.info(
+                "ملصق الموديل مكرر في آخر %s — بدّلناه: %s",
+                STICKER_RECENT_WINDOW, chosen[0] if chosen else "لا شي",
+            )
+        if chosen is not None:
+            sent_sticker = await send_sticker(context, message, chosen)
+            if sent_sticker:
+                remember_sticker(store, message.chat_id, chosen[0])
     elif sticker_index:
         LOG.info(
             "تجاهلنا ملصق الرد في %s (نبرة=%s مسموح=%s)", message.chat_id, reply_mood, sticker_allowed
@@ -3466,7 +3498,7 @@ def main() -> None:
         store.count_stickers("groups"),
     )
     LOG.info(
-        "النسخة: panel+packs+fav-33 | owner_ids=%s | فلتر العمر=%ss | سلسلة النماذج=%s",
+        "النسخة: panel+packs+fav-34 | owner_ids=%s | فلتر العمر=%ss | سلسلة النماذج=%s",
         sorted(cfg.owner_ids),
         cfg.max_message_age_seconds,
         model_chain(cfg),

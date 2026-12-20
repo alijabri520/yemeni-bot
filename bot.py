@@ -654,7 +654,9 @@ SYSTEM_PROMPT_TEMPLATE = """أنت تكتب ردودًا قصيرة نيابة �
 - كل شتيمة تاخذ رد بشتيمة مختلفة من نفس النوع والمستوى وبنفس اللهجة — مو أول وحدة بس، ومو نفس الكلمة.
 - ممنوع تعيد نفس كلمة الشتيمة، وممنوع كلمة «مثلك» في الرد.
 - نوع الشتيمة يحدد نوع الرد: عن الشكل ← رد عن شكله، عن العقل ← رد عن عقله، عن الأم أو الأهل ← رد من نفس النوع بحدود المزح وبلا قذف صريح، عن الحيوانات (كلب/حمار/خروف/جزمه) ← حيوان أو أداة ثانية بنفس الوزن.
-- نوّع: لا تكرر نفس الكلمة مرتين على نفس الشخص، وبلا تصعيد وبلا تهديد.
+- تعرّف على الشتيمة بالمعنى مو بالكلمة الحرفية: الشكل، العقل، الحيوان، الأصل، الأهل، الأكل، اللبس، الجزم، العين، الجسد.
+- عندك بنك شتائم يمنية كبير (يا جزمه، يا نعال، يا شماغ مقلوب، يا خيشة، يا طبق مندي، يا بصل، يا وجه البوم، يا خلقة الجمل، يا كراع، يا فسطاط، يا مخبول، يا مهبول، يا راس البقر، يا تيس، يا جحش، يا ضبع، يا قزم، يا أصلع، يا كرش، يا طرطور، يا صعلوك...). اختر شتيمة من نفس نوع اللي وصلتك، وما تعيد أي كلمة استخدمتها مع نفس الشخص.
+- بلا تصعيد وبلا تهديد.
 - ممنوع التهدئة والوعظ والنصيحة في الرد على الشتيمة: لا «اهدأ»، لا «شل لسانك»، لا «ما يصح»، لا «عيب»، لا «الله يهديك»، ولا «خلينا نحترم بعض». الشتيمة ترد بشتيمة، مو بموعظة ولا بتغيير موضوع.
 - نادِ الشخص باسمه أحيانًا: «يا فلان...» — مرة في الرد، مو في كل جملة، ولو الاسم ما وصلك لا تخترع اسم.
 - لا تختم كل رد بسؤال. السؤال مرة كل ٣–٤ ردود على الأكثر. أغلب الردود تكون مغلقة: تعليق، مزح، أو جواب مباشر بلا سؤال.
@@ -1023,9 +1025,16 @@ def generate_reply(
     media: Optional[dict] = None,
     stickers: Optional[list] = None,
     sender_name: str = "",
+    avoid_insults: str = "",
 ) -> Optional[str]:
     media = media or {}
     turns = build_turns(history, incoming, media.get("note", ""), sender_name)
+    if avoid_insults:
+        turns += (
+            "\n\nقاعدة صارمة: هذي الشتائم استخدمتها قبل مع نفس الشخص — ممنوع نهائيًا تعيد أي وحدة منها، "
+            "اختر كلمة مختلفة تمامًا من نفس النوع: "
+            + avoid_insults
+        )
     system = build_system_prompt(stickers or [])
     models = model_chain(cfg)
     providers = []
@@ -1159,6 +1168,40 @@ def has_wake_word(text: str) -> bool:
     """هل ينادي المستخدم البوت باسمه (فوفو)؟ يعامل معاملة المنشن."""
     norm = normalize_arabic(text)
     return any(word in norm for word in WAKE_WORDS)
+
+
+INSULT_BANK = (
+    # حيوانات
+    "يا تيس", "يا حمار", "يا كلب", "يا خروف", "يا ثور", "يا بقر", "يا جحش", "يا قرد",
+    "يا ديك", "يا نعجة", "يا بغل", "يا ضبع",
+    # العقل والفهم
+    "يا مخبول", "يا مهبول", "يا مجنون", "يا معتوه", "يا راس البقر", "يا راس التيس",
+    "يا ممسوح العقل", "يا ثقيل الفهم", "يا بليد", "يا غبي", "يا فاضي",
+    # الشكل
+    "يا قبيح", "يا دميم", "يا كراع", "يا خشبة", "يا فسطاط", "يا هيكل", "يا مقلب",
+    "يا خلقة الجمل", "يا وجه البوم", "يا مشعوذ", "يا مسخ",
+    # الأكل واللبس والجزم
+    "يا جزمه", "يا نعال", "يا صندل", "يا شماغ مقلوب", "يا وزرة", "يا مريول",
+    "يا خيشة", "يا كيس فحم", "يا طبق مندي", "يا فول", "يا بصل", "يا كبدة",
+    # العين والجسد
+    "يا عور", "يا حول", "يا خرع", "يا نحيل", "يا دب", "يا قزم", "يا رفيع",
+    "يا كرش", "يا أصلع", "يا قرن",
+    # الأصل والصنعة والموقف
+    "يا فوضوي", "يا ساقط", "يا رخيص", "يا مكسر", "يا مسخرة", "يا طرطور",
+    "يا صعلوك", "يا شحات", "يا بواب", "يا جبان", "يا خاين", "يا ناقص",
+)
+
+
+def insults_used_in(text: str) -> list:
+    """أي شتائم من البنك استخدمها الرد (كشف بالكلمة داخل النص)."""
+    value = text or ""
+    return [word for word in INSULT_BANK if word in value]
+
+
+def avoid_insults_text(used: list) -> str:
+    if not used:
+        return ""
+    return "، ".join(used[-40:])
 
 
 def strip_trailing_question(text: str) -> str:
@@ -2107,7 +2150,35 @@ async def maybe_reply(update: Update, context: ContextTypes.DEFAULT_TYPE, messag
 
     await show_typing(context, message)
     sender_name = (getattr(sender, "first_name", "") or "").strip()
-    reply = generate_reply(cfg, history, text, media, stickers, sender_name)
+    used_key = f"used_insults:{chat_key}"
+    try:
+        used_insults = json.loads(store.get(used_key) or "[]")
+    except ValueError:
+        used_insults = []
+    reply = generate_reply(
+        cfg, history, text, media, stickers, sender_name, avoid_insults_text(used_insults)
+    )
+    if reply:
+        fresh = insults_used_in(reply)
+        repeated = [word for word in fresh if word in used_insults]
+        if repeated:
+            LOG.info("شتيمة مكررة (%s) — نعيد التوليد بكلمة غيرها", repeated)
+            retry = generate_reply(
+                cfg,
+                history,
+                text,
+                media,
+                stickers,
+                sender_name,
+                avoid_insults_text(used_insults) + " — ممنوع نهائيًا",
+            )
+            retry_fresh = insults_used_in(retry or "")
+            if retry and not [word for word in retry_fresh if word in used_insults]:
+                reply = retry
+                fresh = retry_fresh
+        if fresh:
+            merged = used_insults + [w for w in fresh if w not in used_insults]
+            store.set(used_key, json.dumps(merged[-40:], ensure_ascii=False))
     if not reply:
         LOG.error("ما قدرنا نولّد رد للرسالة %s", message.message_id)
         return
@@ -2762,7 +2833,7 @@ def main() -> None:
         store.count_stickers("groups"),
     )
     LOG.info(
-        "النسخة: panel+packs+fav-16 | owner_ids=%s | فلتر العمر=%ss | سلسلة النماذج=%s",
+        "النسخة: panel+packs+fav-17 | owner_ids=%s | فلتر العمر=%ss | سلسلة النماذج=%s",
         sorted(cfg.owner_ids),
         cfg.max_message_age_seconds,
         model_chain(cfg),

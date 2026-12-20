@@ -2242,6 +2242,24 @@ async def maybe_reply(update: Update, context: ContextTypes.DEFAULT_TYPE, messag
             chosen = pack_wait_category(store, sender.id)
             set_pack_wait(store, sender.id, False)  # محاولة وحدة فقط
             category, intent_favorite, pack_arg = parse_pack_intent(text)
+            # المستخدم ضغط «إضافة حزمة» وبعدها لصق رابط إيموجي → نحوّله بدل ما نلغي
+            if "addemoji" in text.lower():
+                await send_reply(
+                    context,
+                    message,
+                    await import_emoji_pack(
+                        context, store, pack_arg or text, message.chat_id, str(sender.id),
+                        category, intent_favorite or True,
+                    ),
+                )
+                return
+            if "addtheme" in text.lower():
+                await send_reply(
+                    context,
+                    message,
+                    "هذا رابط ثيم مو حزمة ملصقات — أرسل رابط addstickers أو addemoji.",
+                )
+                return
             if not looks_like_pack(pack_arg):
                 await send_reply(
                     context,
@@ -3151,7 +3169,7 @@ def main() -> None:
         store.count_stickers("groups"),
     )
     LOG.info(
-        "النسخة: panel+packs+fav-26 | owner_ids=%s | فلتر العمر=%ss | سلسلة النماذج=%s",
+        "النسخة: panel+packs+fav-27 | owner_ids=%s | فلتر العمر=%ss | سلسلة النماذج=%s",
         sorted(cfg.owner_ids),
         cfg.max_message_age_seconds,
         model_chain(cfg),

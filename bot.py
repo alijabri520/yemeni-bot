@@ -1381,6 +1381,12 @@ async def send_sticker(context: ContextTypes.DEFAULT_TYPE, message, row) -> bool
         )
         return False
     sticker_id = row[1] or row[2]
+    LOG.info(
+        "إرسال ملصق: chat=%s id=%s conn=%s",
+        message.chat_id,
+        row[0],
+        getattr(message, "business_connection_id", None),
+    )
     kwargs = {"chat_id": message.chat_id, "sticker": sticker_id}
     connection_id = getattr(message, "business_connection_id", None)
     if connection_id:

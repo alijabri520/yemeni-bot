@@ -1109,6 +1109,11 @@ async def send_reply(context: ContextTypes.DEFAULT_TYPE, message, text: str) -> 
     connection_id = getattr(message, "business_connection_id", None)
     if connection_id:
         kwargs["business_connection_id"] = connection_id
+    # في المجموعات: الرد يكون ردًا على رسالة الشخص نفسه عشان يبين لمن الرد
+    chat_type = getattr(getattr(message, "chat", None), "type", None)
+    if chat_type in (ChatType.GROUP, ChatType.SUPERGROUP) and getattr(message, "message_id", None):
+        kwargs["reply_to_message_id"] = message.message_id
+        kwargs["allow_sending_without_reply"] = True
     try:
         await context.bot.send_message(**kwargs)
     except TypeError:
@@ -1532,6 +1537,10 @@ async def send_sticker(context: ContextTypes.DEFAULT_TYPE, message, row) -> bool
     connection_id = getattr(message, "business_connection_id", None)
     if connection_id:
         kwargs["business_connection_id"] = connection_id
+    chat_type = getattr(getattr(message, "chat", None), "type", None)
+    if chat_type in (ChatType.GROUP, ChatType.SUPERGROUP) and getattr(message, "message_id", None):
+        kwargs["reply_to_message_id"] = message.message_id
+        kwargs["allow_sending_without_reply"] = True
     try:
         await context.bot.send_sticker(**kwargs)
         return True
@@ -2713,7 +2722,7 @@ def main() -> None:
         store.count_stickers("groups"),
     )
     LOG.info(
-        "النسخة: panel+packs+fav-8 | owner_ids=%s | فلتر العمر=%ss | سلسلة النماذج=%s",
+        "النسخة: panel+packs+fav-9 | owner_ids=%s | فلتر العمر=%ss | سلسلة النماذج=%s",
         sorted(cfg.owner_ids),
         cfg.max_message_age_seconds,
         model_chain(cfg),

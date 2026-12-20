@@ -699,6 +699,31 @@ def wants_sticker(text: str) -> bool:
     return any(verb in low for verb in STICKER_REQUEST_VERBS)
 
 
+MORE_STICKER_WORDS = (
+    "اكثر", "أكثر", "زود", "زيد", "غيرها", "غيرهم", "بعدها", "بعدين", "كمان", "باقي",
+)
+
+
+def wants_more_stickers(text: str) -> bool:
+    """«اكثر» / «زود» / «هات غيرها» بعد ملصق → ملصقات إضافية."""
+    value = (text or "").strip().lower()
+    if not value or len(value) > 25:
+        return False
+    return any(word in value for word in MORE_STICKER_WORDS)
+
+
+def pick_stickers(store: Store, category: str, count: int = 3) -> list:
+    """يختار عدة ملصقات مختلفة: المفضلة أولًا ثم الباقي، بدون تكرار."""
+    rows = store.list_stickers(category=category)
+    if not rows:
+        return []
+    favorites = [row for row in rows if len(row) > 6 and row[6]]
+    others = [row for row in rows if not (len(row) > 6 and row[6])]
+    random.shuffle(favorites)
+    random.shuffle(others)
+    return (favorites + others)[: max(1, count)]
+
+
 def pick_sticker(store: Store, category: str) -> Optional[tuple]:
     """يختار ملصقًا من التصنيف: المفضلة أولًا، وإلا أي ملصق منه."""
     rows = store.list_stickers(category=category)
@@ -1783,6 +1808,25 @@ async def maybe_reply(update: Update, context: ContextTypes.DEFAULT_TYPE, messag
         store.add_history(chat_key, "customer", text)
         store.add_history(chat_key, "me", status)
         LOG.info("طلب ملصق وما في ملصقات محفوظة (%s)", sender.id)
+        return
+
+    # «اكثر» / «زود» / «هات غيرها» → ٣ ملصقات إضافية من نفس التصنيف
+    if text and wants_more_stickers(text):
+        extra = pick_stickers(store, sticker_category, 3)
+        sent_count = 0
+        for row in extra:
+            if await send_sticker(context, message, row):
+                sent_count += 1
+        if sent_count:
+            store.add_history(chat_key, "customer", text)
+            store.add_history(chat_key, "me", f"[{sent_count} ملصقات]")
+            LOG.info("أرسلنا %s ملصقات إضافية لـ%s", sent_count, sender.id)
+            return
+        status = sticker_status_text(store)
+        await send_reply(context, message, status)
+        store.add_history(chat_key, "customer", text)
+        store.add_history(chat_key, "me", status)
+        LOG.info("طلب ملصقات إضافية وما في ملصقات (%s)", sender.id)
         return
 
     # سؤال عن الملصقات → حالة صريحة بدل رد ضعيف من النموذج

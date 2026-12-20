@@ -29,12 +29,13 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Optional
 
 import requests
-from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram import ChatMember, InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.constants import ChatAction, ChatType
 from telegram.ext import (
     Application,
     BusinessConnectionHandler,
     CallbackQueryHandler,
+    ChatMemberHandler,
     CommandHandler,
     ContextTypes,
     MessageHandler,
@@ -821,7 +822,11 @@ def split_sticker_marker(text: str, count: int) -> tuple:
 
 
 FAST_MODEL = "gemini-3.1-flash-lite"
-BACKUP_MODELS = ("gemini-3.5-flash", "gemini-2.5-flash-lite")
+BACKUP_MODELS = (
+    "gemini-3.5-flash-lite",
+    "gemini-flash-lite-latest",
+    "gemini-3.5-flash",
+)
 SLOW_MODELS = {"gemini-3.5-flash", "gemini-flash-latest", "gemini-3-flash-preview"}
 
 
@@ -2139,6 +2144,45 @@ async def on_private_message(update: Update, context: ContextTypes.DEFAULT_TYPE)
     await maybe_reply(update, context, message)
 
 
+async def on_group_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    message = update.effective_message
+    if message is None:
+        return
+    await maybe_reply(update, context, message)
+
+
+async def on_my_chat_member(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """نسجّل أي تغيير في عضوية البوت، ونعرّف بنفسنا أول ما ينضاف لمجموعة."""
+    mcm = update.my_chat_member
+    if mcm is None:
+        return
+    chat = mcm.chat
+    status = getattr(mcm.new_chat_member, "status", "")
+    LOG.info(
+        "عضوية البوت تغيّرت: chat=%s type=%s title=%r الحالة=%s بواسطة=%s",
+        chat.id,
+        chat.type,
+        getattr(chat, "title", None),
+        status,
+        getattr(mcm.from_user, "id", None),
+    )
+    if chat.type in (ChatType.GROUP, ChatType.SUPERGROUP) and status in (
+        ChatMember.MEMBER,
+        ChatMember.ADMINISTRATOR,
+    ):
+        try:
+            await context.bot.send_message(
+                chat_id=chat.id,
+                text=(
+                    "أنا مساعد 👋\n"
+                    "ردّ على هذي الرسالة أو اكتب @ATRRTABOT وأرد عليك."
+                ),
+            )
+            LOG.info("أرسلنا رسالة تعريف في المجموعة %s", chat.id)
+        except Exception as exc:  # noqa: BLE001
+            LOG.warning("تعذر إرسال رسالة التعريف في %s: %s", chat.id, exc)
+
+
 async def on_owner_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     cfg: Config = context.application.bot_data["cfg"]
     store: Store = context.application.bot_data["store"]
@@ -2454,7 +2498,20 @@ def main() -> None:
     application.add_handler(
         MessageHandler(filters.ChatType.PRIVATE & ~filters.COMMAND, on_private_message)
     )
+    # المجموعات: أول ما ينضاف البوت نعرف بعضوية + نعرّف بنفسنا
+    application.add_handler(
+        ChatMemberHandler(on_my_chat_member, ChatMemberHandler.MY_CHAT_MEMBER)
+    )
+    # رسائل المجموعات (كانت ما تنوصل لأي معالج قبل هذا)
+    application.add_handler(
+        MessageHandler(
+            (filters.ChatType.GROUP | filters.ChatType.SUPERGROUP)
+            & ~filters.UpdateType.BUSINESS_MESSAGE,
+            on_group_message,
+        )
+    )
     application.add_error_handler(on_error)
+    LOG.info("المعالجات: خاص ✓ · مجموعات ✓ · business ✓ · عضوية المجموعات ✓")
 
     if cfg.enable_health_server and cfg.port:
         start_health_server(cfg.port)

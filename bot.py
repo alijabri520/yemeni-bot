@@ -1715,6 +1715,31 @@ def parse_pack_argument(argument: str) -> tuple:
     return category, text
 
 
+PACK_FAVORITE_WORDS = ("مميز", "مميزة", "مفضلة", "مفضله", "fav", "favorite", "favourite")
+PACK_GROUP_WORDS = ("مجموعات", "مجموعة", "مجموعه", "groups", "group")
+PACK_PRIVATE_WORDS = ("خاص", "خاصة", "خاصه", "private")
+
+
+def parse_pack_intent(text: str) -> tuple:
+    """يفهم التصنيف والتمييز من أي مكان في الرسالة (قبل الرابط أو بعده)."""
+    category = DEFAULT_STICKER_CATEGORY
+    favorite = False
+    keep = []
+    for token in (text or "").split():
+        clean = token.strip().strip("،:؛,.").lower()
+        if clean in PACK_FAVORITE_WORDS:
+            favorite = True
+            continue
+        if clean in PACK_GROUP_WORDS:
+            category = "groups"
+            continue
+        if clean in PACK_PRIVATE_WORDS:
+            category = "private"
+            continue
+        keep.append(token)
+    return category, favorite, " ".join(keep).strip()
+
+
 def pack_wait_key(user_id: int) -> str:
     return f"pack_wait:{user_id}"
 
@@ -1887,14 +1912,7 @@ async def handle_owner_commands(
                 "لحزم المجموعات: اكتب «مجموعات» قبل الرابط — والافتراضي «خاص».",
             )
             return True
-        favorite = False
-        lowered = argument.strip()
-        for word_fav in ("مميز", "مفضلة", "مفضله", "fav", "favorite"):
-            if lowered.lower().startswith(word_fav):
-                favorite = True
-                lowered = lowered[len(word_fav):].strip()
-                break
-        category, pack_arg = parse_pack_argument(lowered)
+        category, favorite, pack_arg = parse_pack_intent(argument)
         reply = await import_pack(
             context, store, pack_arg, str(message.from_user.id), category, favorite
         )
@@ -2085,7 +2103,7 @@ async def maybe_reply(update: Update, context: ContextTypes.DEFAULT_TYPE, messag
         if text and pack_wait_active(store, sender.id) and not text.startswith("/"):
             chosen = pack_wait_category(store, sender.id)
             set_pack_wait(store, sender.id, False)  # محاولة وحدة فقط
-            category, pack_arg = parse_pack_argument(text)
+            category, intent_favorite, pack_arg = parse_pack_intent(text)
             if not looks_like_pack(pack_arg):
                 await send_reply(
                     context,
@@ -2097,7 +2115,7 @@ async def maybe_reply(update: Update, context: ContextTypes.DEFAULT_TYPE, messag
                 return
             if category == DEFAULT_STICKER_CATEGORY:
                 category = chosen
-            favorite = pack_wait_favorite(store, sender.id)
+            favorite = intent_favorite or pack_wait_favorite(store, sender.id)
             set_pack_wait_favorite(store, sender.id, False)
             await send_reply(
                 context,
@@ -2105,6 +2123,28 @@ async def maybe_reply(update: Update, context: ContextTypes.DEFAULT_TYPE, messag
                 await import_pack(context, store, pack_arg, str(sender.id), category, favorite),
             )
             return
+        # رابط إيموجي/ثيم → رسالة واضحة بدل ما يروح للموديل
+        if text and ("addemoji" in text.lower() or "addtheme" in text.lower()):
+            await send_reply(
+                context,
+                message,
+                "هذا رابط إيموجي مو حزمة ملصقات — أرسل رابط addstickers.\n"
+                "مثال: https://t.me/addstickers/NAME",
+            )
+            return
+        # رابط حزمة لوحده (بدون أمر) → نضيفه على طول، خاص افتراضيًا
+        if text and "addstickers" in text.lower():
+            intent_category, intent_favorite, intent_arg = parse_pack_intent(text)
+            if looks_like_pack(intent_arg):
+                LOG.info("رابط حزمة مباشر: تصنيف=%s مميز=%s", intent_category, intent_favorite)
+                await send_reply(
+                    context,
+                    message,
+                    await import_pack(
+                        context, store, intent_arg, str(sender.id), intent_category, intent_favorite
+                    ),
+                )
+                return
         if await handle_owner_commands(context, message, text, cfg, store):
             return
         if text.startswith("/"):
@@ -2954,7 +2994,7 @@ def main() -> None:
         store.count_stickers("groups"),
     )
     LOG.info(
-        "النسخة: panel+packs+fav-22 | owner_ids=%s | فلتر العمر=%ss | سلسلة النماذج=%s",
+        "النسخة: panel+packs+fav-23 | owner_ids=%s | فلتر العمر=%ss | سلسلة النماذج=%s",
         sorted(cfg.owner_ids),
         cfg.max_message_age_seconds,
         model_chain(cfg),

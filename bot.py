@@ -885,7 +885,7 @@ STICKER_SEND_MIN_SECONDS = 3
 
 STICKER_AFTER_REPLY_PRIVATE = True   # الملصق مسموح في محادثة المالك
 STICKER_AFTER_REPLY_GROUPS = True    # ومسموح في المجموعات
-STICKER_AFTER_REPLY_CHANCE = 0.10    # نادر جدًا: ١٠٪ من الردود
+STICKER_AFTER_REPLY_CHANCE = 0.30    # ٣٠٪ من الردود (والمحايد/الجدي صفر)
 STICKER_MOODS = ("laugh", "sad", "love", "cheer")  # نبرة تناسب ملصق (المحايد والجدي: لا)
 
 
@@ -978,9 +978,15 @@ def remember_sticker(store: Store, chat_id, sticker_id) -> None:
     store.set(f"recent_stickers:{chat_id}", json.dumps(ids[-STICKER_RECENT_WINDOW:]))
 
 
-def pick_favorite_sticker(store: Store, chat_id, mood: Optional[str] = None) -> Optional[tuple]:
-    """ملصق مميز يناسب النبرة، وما يتكرر خلال آخر ١٠ ملصقات في نفس المحادثة."""
-    rows = sendable_rows(store.favorites())
+def pick_favorite_sticker(
+    store: Store, chat_id, mood: Optional[str] = None,
+    category: str = DEFAULT_STICKER_CATEGORY,
+) -> Optional[tuple]:
+    """ملصق من التصنيف (كل الملصقات، مو المميزة بس) يناسب النبرة.
+
+    ما يتكرر خلال آخر ١٠ ملصقات في نفس المحادثة، ولو استُنفد التصنيف → None.
+    """
+    rows = sendable_rows(store.list_stickers(category=category))
     if not rows:
         return None
     recent = set(recent_sticker_ids(store, chat_id))
@@ -1025,7 +1031,7 @@ def pick_custom_emoji(store: Store, chat_id, mood: Optional[str] = None) -> Opti
 
 async def send_favorite_sticker_after_reply(
     context: ContextTypes.DEFAULT_TYPE, message, store: Store, enabled: bool,
-    reply_text: str = "",
+    reply_text: str = "", category: str = DEFAULT_STICKER_CATEGORY,
 ) -> None:
     """ملصق مميز بعد الرد، بنبرة قريبة من الرد — ما يأثر على الرد لو فشل."""
     if not enabled:
@@ -1033,7 +1039,7 @@ async def send_favorite_sticker_after_reply(
     if getattr(message, "business_connection_id", None):
         return
     mood = classify_mood(reply_text)
-    row = pick_favorite_sticker(store, message.chat_id, mood)
+    row = pick_favorite_sticker(store, message.chat_id, mood, category)
     if row is None:
         return
     kwargs = {"chat_id": message.chat_id, "sticker": row[1] or row[2]}
@@ -2825,7 +2831,10 @@ async def maybe_reply(update: Update, context: ContextTypes.DEFAULT_TYPE, messag
 
     if reply_text and sticker_allowed and not sent_sticker:
         enabled = STICKER_AFTER_REPLY_PRIVATE if (owner and not is_group) else STICKER_AFTER_REPLY_GROUPS
-        await send_favorite_sticker_after_reply(context, message, store, enabled, reply_text)
+        category = "groups" if is_group else DEFAULT_STICKER_CATEGORY
+        await send_favorite_sticker_after_reply(
+            context, message, store, enabled, reply_text, category
+        )
     elif reply_text:
         LOG.info(
             "بدون ملصق بعد الرد في %s (نبرة=%s مسموح=%s)", message.chat_id, reply_mood, sticker_allowed
@@ -3498,7 +3507,7 @@ def main() -> None:
         store.count_stickers("groups"),
     )
     LOG.info(
-        "النسخة: panel+packs+fav-34 | owner_ids=%s | فلتر العمر=%ss | سلسلة النماذج=%s",
+        "النسخة: panel+packs+fav-36 | owner_ids=%s | فلتر العمر=%ss | سلسلة النماذج=%s",
         sorted(cfg.owner_ids),
         cfg.max_message_age_seconds,
         model_chain(cfg),

@@ -1,15 +1,58 @@
 name: keepalive
+
+# Keeps the free Render instance (yemeni-bot) from sleeping.
+# GitHub's 5-minute cron is heavily delayed on low-traffic repos (measured:
+# one fire every 35-90 minutes), which is why the old one-shot ping let the
+# service sleep. So each job now pings in a loop for ~5h45m and the cron only
+# has to start the next job before the previous one ends (6h job limit).
+
 on:
   schedule:
     - cron: '*/5 * * * *'
   workflow_dispatch:
+
+permissions:
+  contents: write
+
 concurrency:
   group: keepalive
   cancel-in-progress: false
+
 jobs:
   ping:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 355
     steps:
-      - name: Ping the bot so the free instance stays awake
-        run: curl -fsS -m 120 https://yemeni-bot.onrender.com/ > /dev/null
+      - name: Keep the free Render instance awake
+        run: |
+          url="https://yemeni-bot.onrender.com/"
+          end=$(( $(date +%s) + 345 * 60 ))
+          n=0
+          while [ "$(date +%s)" -lt "$end" ]; do
+            n=$((n + 1))
+            code=$(curl -s -o /dev/null -m 120 -w '%{http_code}' "$url" || echo 000)
+            echo "ping $n: $code at $(date -u +%H:%M:%SZ)"
+            sleep 240
+          done
+
+      - name: Daily heartbeat commit so GitHub keeps this schedule enabled
+        if: always()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          path=".keepalive-heartbeat"
+          api="https://api.github.com/repos/${GITHUB_REPOSITORY}/contents/${path}"
+          today=$(date -u +%F)
+          cur=$(curl -s -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" "$api" || true)
+          sha=$(printf '%s' "$cur" | jq -r '.sha // empty')
+          old=$(printf '%s' "$cur" | jq -r '.content // empty' | base64 -d 2>/dev/null | tr -d '\r\n' || true)
+          if [ "$old" = "$today" ]; then
+            echo "heartbeat already updated today ($today)"
+            exit 0
+          fi
+          content=$(printf '%s\n' "$today" | base64 -w0)
+          payload=$(jq -n --arg m "keepalive heartbeat $today" --arg c "$content" --arg b "main" --arg s "$sha" \
+            '{message:$m, content:$c, branch:$b} + (if $s == "" then {} else {sha:$s} end)')
+          curl -s -o /dev/null -w 'heartbeat commit: %{http_code}\n' \
+            -X PUT -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
+            -H "Content-Type: application/json" -d "$payload" "$api" || true

@@ -3395,7 +3395,7 @@ async def post_init(application: Application) -> None:
 
 TTS_ALLOWED_VOICES = ("ar-YE-SalehNeural", "ar-YE-MaryamNeural")
 TTS_MAX_CHARS = 300
-TTS_KEY = "aghani-fsEYtmklX7FGrQgBjs4f9JI6"
+TTS_KEY = os.environ.get("AGHANI_KEY") or "aghani-fsEYtmklX7FGrQgBjs4f9JI6"
 
 
 def _tts_mp3(text: str, voice: str) -> bytes:

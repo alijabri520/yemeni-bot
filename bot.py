@@ -3389,6 +3389,30 @@ async def post_init(application: Application) -> None:
 # ---------------------------------------------------------------------------
 
 
+# ---------------------------------------------------------------------------
+# مسار TTS بسيط: تطبيق أندرويد يجيب صوت عربي mp3 من نفس سيرفر الصحة
+# ---------------------------------------------------------------------------
+
+TTS_ALLOWED_VOICES = ("ar-YE-SalehNeural", "ar-YE-MaryamNeural")
+TTS_MAX_CHARS = 300
+TTS_KEY = "aghani-fsEYtmklX7FGrQgBjs4f9JI6"
+
+
+def _tts_mp3(text: str, voice: str) -> bytes:
+    """يولّد mp3 عبر edge-tts. يتنادى داخل ثريد السيرفر فـ asyncio.run آمن."""
+    import edge_tts
+
+    async def _collect() -> bytes:
+        buf = bytearray()
+        communicate = edge_tts.Communicate(text, voice)
+        async for chunk in communicate.stream():
+            if chunk.get("type") == "audio":
+                buf.extend(chunk["data"])
+        return bytes(buf)
+
+    return asyncio.run(_collect())
+
+
 def start_health_server(port: int) -> None:
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self) -> None:  # noqa: N802
@@ -3398,6 +3422,57 @@ def start_health_server(port: int) -> None:
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
+
+        def _send_json(self, status: int, payload: dict) -> None:
+            body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_POST(self) -> None:  # noqa: N802
+            if self.path.split("?", 1)[0] != "/tts":
+                self._send_json(404, {"error": "not found"})
+                return
+            if self.headers.get("X-Aghani-Key") != TTS_KEY:
+                self._send_json(403, {"error": "forbidden"})
+                return
+            try:
+                length = int(self.headers.get("Content-Length") or 0)
+                raw = self.rfile.read(length) if length > 0 else b""
+                payload = json.loads(raw or b"{}")
+            except Exception:  # noqa: BLE001
+                self._send_json(400, {"error": "bad request"})
+                return
+            if not isinstance(payload, dict):
+                self._send_json(400, {"error": "bad request"})
+                return
+            text = payload.get("text")
+            voice = payload.get("voice")
+            if not isinstance(text, str) or not text.strip():
+                self._send_json(400, {"error": "text required"})
+                return
+            if not isinstance(voice, str) or voice not in TTS_ALLOWED_VOICES:
+                self._send_json(400, {"error": "voice not allowed"})
+                return
+            if len(text) > TTS_MAX_CHARS:
+                self._send_json(400, {"error": "text too long"})
+                return
+            try:
+                audio = _tts_mp3(text, voice)
+            except Exception as exc:  # noqa: BLE001
+                LOG.warning("تعذر توليد الصوت: %s", exc)
+                self._send_json(502, {"error": "tts failed"})
+                return
+            if not audio:
+                self._send_json(502, {"error": "tts empty"})
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "audio/mpeg")
+            self.send_header("Content-Length", str(len(audio)))
+            self.end_headers()
+            self.wfile.write(audio)
 
         def log_message(self, fmt: str, *args) -> None:  # noqa: A003
             LOG.debug("health: " + fmt, *args)

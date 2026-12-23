@@ -149,8 +149,9 @@ class Config:
             gemini_tts_model=_env_str("GEMINI_TTS_MODEL", "gemini-3.8-flash-tts"),
             gemini_tts_style=_env_str(
                 "GEMINI_TTS_STYLE",
-                "warm friendly Sana'ani Yemeni Arabic, casual everyday speech like a close friend, "
-                "soft and natural, not formal and not a news-reader tone",
+                "Yemeni Sana'ani dialect accent, warm and gentle like a young woman from Sana'a "
+                "talking to a friend, relaxed pace, natural emotion, informal, "
+                "never formal Arabic and never a news-reader tone",
             ),
             tts_max_chars=max(60, _env_int("TTS_MAX_CHARS", 350)),
             enable_health_server=_env_bool("ENABLE_HEALTH_SERVER", True),

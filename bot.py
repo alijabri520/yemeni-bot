@@ -1723,12 +1723,12 @@ def panel_text(store: Store) -> str:
 
 def voice_panel_text(store: Store, cfg: "Config") -> str:
     mode = voice_mode(store, cfg)
-    echo = "شغّال ✅" if owner_echo_on(store) else "مطفي ⛔"
+    echo = "شغّال ✅" if owner_chat_voice_on(store) else "مطفي ⛔"
     return (
         "🔊 إعدادات الصوت\n\n"
         f"الوضع الحالي: {VOICE_MODE_LABELS.get(mode, mode)}\n"
-        f"تحويل كلامي صوت: {echo}\n\n"
-        "• حوّل كلامي صوت: أي رسالة تكتبها أنت تنرسل صوت بنصها الحرفي، تلقائيًا وبدون أوامر.\n"
+        f"وضع المحادثة الصوتية: {echo}\n\n"
+        "• وضع المحادثة الصوتية: أي رسالة تكتبها أنت، البوت يفهمها ويرد عليها، وردّه يوصلك صوت.\n"
         "• نص + صوت: كل رد يجيك مكتوب ومعه voice note بنفس الكلام.\n"
         "• صوت بس: voice note بدون نص.\n"
         "• نص بس: الردود مكتوبة، بدون صوت.\n\n"
@@ -1743,11 +1743,11 @@ def voice_panel_keyboard(store: Store, cfg: "Config") -> InlineKeyboardMarkup:
     def mark(value: str) -> str:
         return "✅ " if mode == value else ""
 
-    echo_on = owner_echo_on(store)
+    echo_on = owner_chat_voice_on(store)
     return InlineKeyboardMarkup([
         [InlineKeyboardButton(
-            "حوّل كلامي صوت: مطفي ⛔" if echo_on else "حوّل كلامي صوت: شغّال ✅",
-            callback_data="vm:echo",
+            "وضع المحادثة الصوتية: مطفي ⛔" if echo_on else "وضع المحادثة الصوتية: شغّال ✅",
+            callback_data="vm:chatvoice",
         )],
         [InlineKeyboardButton("الصوت: مطفي ⛔" if on else "الصوت: شغّال ✅", callback_data="vm:toggle")],
         [InlineKeyboardButton(mark("text_voice") + "نص + صوت", callback_data="vm:text_voice")],
@@ -2468,7 +2468,7 @@ async def handle_owner_commands(
     if say_phrase:
         if say_phrase:
             LOG.info("طلب نطق حرفي: %r", say_phrase[:80])
-            sent = await send_voice_reply(context, message, say_phrase, cfg)
+            sent = await send_voice_reply(context, message, say_phrase, cfg, literal=True)
             if not sent:
                 await send_reply(context, message, say_phrase)
             return True
@@ -2802,12 +2802,6 @@ async def maybe_reply(update: Update, context: ContextTypes.DEFAULT_TYPE, messag
                 "/addpack /addemoji /delsticker /fav /favs /cancel",
             )
             return
-        # «حوّل كلامي صوت»: ننطق نصه حرفيًا بدل أي رد ذكي، وبدون أي اعتذار
-        if owner and text.strip() and owner_echo_on(store):
-            LOG.info("تحويل كلام المالك لصوت: %r", text[:80])
-            if not await send_voice_reply(context, message, text, cfg, literal=True):
-                await send_reply(context, message, text)
-            return
         # صاحب الحساب في الخاص: نكمل ونرد دايمًا، بدون شرط وضع الغياب.
     else:
         if text.split("@")[0].lower() == "/id":
@@ -3036,8 +3030,9 @@ async def maybe_reply(update: Update, context: ContextTypes.DEFAULT_TYPE, messag
     if reply_text:
         # الصوت: Gemini أولًا وedge-tts احتياطيًا. الافتراضي نص + صوت مع بعض.
         mode = voice_mode(store, cfg)
+        chat_voice = bool(owner) and owner_chat_voice_on(store)
         voice_sent = False
-        if mode != "off" and not is_group and len(reply_text) <= cfg.tts_max_chars:
+        if (mode != "off" or chat_voice) and not is_group and len(reply_text) <= cfg.tts_max_chars:
             voice_sent = await send_voice_reply(context, message, reply_text, cfg)
         if not voice_sent or mode == "text_voice":
             # إيموجي بريميوم من الحزمة داخل نص الرد (خاص ومجموعات، بدون Business)
@@ -3383,10 +3378,10 @@ async def on_panel_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) 
 
     if data.startswith("vm:"):
         action = data.split(":", 1)[1]
-        if action == "echo":
-            new_state = "0" if owner_echo_on(store) else "1"
-            store.set(OWNER_ECHO_KEY, new_state)
-            LOG.info("حوّل كلامي صوت: %s", "شغّال" if new_state == "1" else "مطفي")
+        if action == "chatvoice":
+            new_state = "0" if owner_chat_voice_on(store) else "1"
+            store.set(OWNER_CHAT_VOICE_KEY, new_state)
+            LOG.info("وضع المحادثة الصوتية: %s", "شغّال" if new_state == "1" else "مطفي")
             await query.answer("تم ✅")
             await edit_panel(query, store, view="voice", cfg=cfg)
             return
@@ -3660,12 +3655,12 @@ _MODEL_COOLDOWN: dict = {}       # موديل → وقت نهاية الإيقا
 _MODEL_DAILY_COOLDOWN = 6 * 3600  # لو الحصة اليومية خلصت، نجرّبه بعد ٦ ساعات
 
 
-OWNER_ECHO_KEY = "owner_echo_voice"
+OWNER_CHAT_VOICE_KEY = "owner_chat_voice"
 
 
-def owner_echo_on(store: "Store") -> bool:
-    """«حوّل كلامي صوت» — كل رسالة يكتبها المالك تنرسل صوت بنصها الحرفي."""
-    return store.get(OWNER_ECHO_KEY) == "1"
+def owner_chat_voice_on(store: "Store") -> bool:
+    """«وضع المحادثة الصوتية» — ردود البوت على المالك توصل صوت."""
+    return store.get(OWNER_CHAT_VOICE_KEY) == "1"
 
 
 def _model_ready(model: str) -> bool:

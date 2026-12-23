@@ -3483,6 +3483,37 @@ def _voice_text(text: str) -> str:
     return clean
 
 
+MOOD_STYLE_HINTS = {
+    "laugh": "playful and laughing, a real smile in the voice, light and teasing",
+    "cheer": "happy and upbeat, smiling while talking, warm enthusiasm but natural",
+    "love": "affectionate and tender, soft warm tone, gentle smile",
+    "sad": "gentle and comforting, soft low tone, sincere sympathy, slower pace",
+    "angry": "firm and serious but still warm, controlled, slightly tense",
+}
+QUESTION_STYLE_HINT = "friendly curious tone, like a friend asking a real question"
+JOY_WORDS = ("مبروك", "الف مبروك", "ألف مبروك", "فرحت", "فرحان", "بشرى", "تستاهل", "عقبال", "يا سلام")
+CONDOLENCE_WORDS = ("الله يرحم", "عظم الله أجرك", "البقاء لله", "انا لله", "إنا لله", "تعازي", "عزائي")
+
+
+def tts_style_for(text: str, base_style: str) -> str:
+    """يبني وصف الأسلوب من مزاج الرد: فرح، تعزية، سؤال... عشان الصوت يطلع فيه إحساس."""
+    hints = []
+    lowered = (text or "")
+    if any(word in lowered for word in CONDOLENCE_WORDS):
+        hints.append(MOOD_STYLE_HINTS["sad"])
+    elif any(word in lowered for word in JOY_WORDS):
+        hints.append(MOOD_STYLE_HINTS["cheer"])
+    else:
+        mood = classify_mood(lowered)
+        hint = MOOD_STYLE_HINTS.get(mood)
+        if hint:
+            hints.append(hint)
+    if (text or "").strip().endswith(("؟", "?")):
+        hints.append(QUESTION_STYLE_HINT)
+    hints.append("expressive and alive, natural human emotion, never flat or robotic")
+    return base_style.rstrip(" ,.") + ", " + ", ".join(hints)
+
+
 def _gemini_tts_styled(text: str, voice: str, model: str, api_key: str, style: str,
                        timeout: int = 45) -> bytes:
     """Gemini TTS عبر Interactions API مع وصف أسلوب الكلام (speech_metadata)."""
@@ -3541,11 +3572,11 @@ def _gemini_tts_plain(text: str, voice: str, model: str, api_key: str, timeout: 
     return base64.b64decode(data)
 
 
-def _gemini_tts(text: str, cfg: "Config") -> bytes:
+def _gemini_tts(text: str, cfg: "Config", style: str) -> bytes:
     """Gemini TTS مع الأسلوب، ولو فشل نجرّب الصيغة البسيطة."""
     try:
         return _gemini_tts_styled(
-            text, cfg.gemini_tts_voice, cfg.gemini_tts_model, cfg.gemini_api_key, cfg.gemini_tts_style
+            text, cfg.gemini_tts_voice, cfg.gemini_tts_model, cfg.gemini_api_key, style
         )
     except Exception as exc:  # noqa: BLE001
         message = str(exc)
@@ -3585,7 +3616,8 @@ async def _build_voice_ogg(cfg: "Config", text: str) -> tuple:
     for provider in providers:
         try:
             if provider == "gemini":
-                wav = await asyncio.to_thread(_gemini_tts, text, cfg)
+                style = tts_style_for(text, cfg.gemini_tts_style)
+                wav = await asyncio.to_thread(_gemini_tts, text, cfg, style)
                 return await asyncio.to_thread(_audio_to_ogg_opus, wav), "gemini"
             mp3 = await asyncio.to_thread(_tts_mp3, text, cfg.tts_voice)
             if not mp3:

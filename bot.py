@@ -78,6 +78,24 @@ def _env_bool(name: str, default: bool = False) -> bool:
     return raw.lower() in {"1", "true", "yes", "on", "y"}
 
 
+def _parse_tts_models(raw: str) -> tuple:
+    """يحوّل "model:styled,model:plain" إلى tuple من (الموديل، النوع)."""
+    out = []
+    for chunk in (raw or "").split(","):
+        chunk = chunk.strip()
+        if not chunk:
+            continue
+        if ":" in chunk:
+            model, kind = chunk.rsplit(":", 1)
+            kind = kind.strip().lower()
+        else:
+            model, kind = chunk, "styled"
+        model = model.strip()
+        if model:
+            out.append((model, kind if kind in ("styled", "plain") else "styled"))
+    return tuple(out)
+
+
 @dataclass(frozen=True)
 class Config:
     token: str
@@ -148,13 +166,12 @@ class Config:
             tts_voice=_env_str("TTS_VOICE", "ar-YE-MaryamNeural"),
             gemini_tts_voice=_env_str("GEMINI_TTS_VOICE", "Sulafat"),
             gemini_tts_model=_env_str("GEMINI_TTS_MODEL", "gemini-3.8-flash-tts"),
-            gemini_tts_models=tuple(
-                m.strip()
-                for m in _env_str(
+            gemini_tts_models=_parse_tts_models(
+                _env_str(
                     "GEMINI_TTS_MODELS",
-                    "gemini-3.8-flash-tts,gemini-3.8-flash-lite-tts",
-                ).split(",")
-                if m.strip()
+                    "gemini-3.8-flash-tts:styled,gemini-3.8-flash-lite-tts:styled,"
+                    "gemini-3.1-flash-tts-preview:plain,gemini-2.5-flash-preview-tts:plain",
+                )
             ),
             gemini_tts_style=_env_str(
                 "GEMINI_TTS_STYLE",
@@ -3684,6 +3701,44 @@ def _gemini_tts_plain(text: str, voice: str, model: str, api_key: str, timeout: 
     return base64.b64decode(data)
 
 
+def _pcm_to_wav(pcm: bytes, rate: int = 24000, channels: int = 1, sampwidth: int = 2) -> bytes:
+    """يلفّ PCM الخام داخل WAV — بعض موديلات Gemini ترجّع audio/l16 بدون هيدر."""
+    import struct
+
+    header = b"RIFF" + struct.pack("<I", 36 + len(pcm)) + b"WAVEfmt "
+    header += struct.pack("<IHHIIHH", 16, 1, channels, rate,
+                          rate * channels * sampwidth, channels * sampwidth, sampwidth * 8)
+    header += b"data" + struct.pack("<I", len(pcm))
+    return header + pcm
+
+
+def _gemini_tts_plain_model(text: str, voice: str, model: str, api_key: str, timeout: int = 45) -> bytes:
+    """موديلات TTS القديمة: generateContent، وبعضها يرجّع PCM خام."""
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+    payload = {
+        "contents": [{"parts": [{"text": text}]}],
+        "generationConfig": {
+            "responseModalities": ["AUDIO"],
+            "speechConfig": {"voiceConfig": {"prebuiltVoiceConfig": {"voiceName": voice}}},
+        },
+    }
+    resp = requests.post(url, json=payload,
+                         headers={"x-goog-api-key": api_key, "Content-Type": "application/json"},
+                         timeout=timeout)
+    if resp.status_code != 200:
+        raise RuntimeError(f"gemini {model} http {resp.status_code}: {resp.text[:160]}")
+    part = resp.json()["candidates"][0]["content"]["parts"][0]
+    inline = part.get("inlineData") or part.get("inline_data") or {}
+    data = inline.get("data")
+    if not data:
+        raise RuntimeError(f"gemini {model}: no audio")
+    audio = base64.b64decode(data)
+    mime = (inline.get("mimeType") or inline.get("mime_type") or "").lower()
+    if "l16" in mime or "pcm" in mime:
+        audio = _pcm_to_wav(audio)
+    return audio
+
+
 def _gemini_tts(text: str, cfg: "Config", style: str) -> bytes:
     """Gemini TTS مع الأسلوب، ولو فشل نجرّب الصيغة البسيطة."""
     try:
@@ -3726,26 +3781,26 @@ async def _build_voice_ogg(cfg: "Config", text: str) -> tuple:
     global _TTS_COOLDOWN_UNTIL
     last_exc: Optional[Exception] = None
     style = tts_style_for(text, cfg.gemini_tts_style)
-    models = list(cfg.gemini_tts_models) or [cfg.gemini_tts_model]
-    if cfg.gemini_api_key and cfg.tts_provider != "edge" and time.time() >= _TTS_COOLDOWN_UNTIL:
-        for model in models:
+    models = list(cfg.gemini_tts_models) or [(cfg.gemini_tts_model, "styled")]
+    if cfg.gemini_api_key and cfg.tts_provider != "edge":
+        for model, kind in models:
             if not _model_ready(model):
                 LOG.info("نتخطى %s — حصته اليومية خلصت", model)
                 continue
             try:
-                wav = await asyncio.to_thread(_gemini_tts_styled, text, cfg.gemini_tts_voice, model,
-                                              cfg.gemini_api_key, style)
+                if kind == "plain":
+                    wav = await asyncio.to_thread(_gemini_tts_plain_model, text, cfg.gemini_tts_voice,
+                                                  model, cfg.gemini_api_key)
+                else:
+                    wav = await asyncio.to_thread(_gemini_tts_styled, text, cfg.gemini_tts_voice, model,
+                                                  cfg.gemini_api_key, style)
                 return await asyncio.to_thread(_audio_to_ogg_opus, wav), f"gemini:{model}"
             except Exception as exc:  # noqa: BLE001
                 last_exc = exc
                 message = str(exc)
-                if "429" in message or "RESOURCE_EXHAUSTED" in message:
-                    if "per day" in message:
-                        _cool_model(model)
-                        LOG.warning("حصة %s اليومية خلصت — نجرّبه بعد ٦ ساعات", model)
-                    else:
-                        _TTS_COOLDOWN_UNTIL = time.time() + _TTS_COOLDOWN_SECONDS
-                        LOG.warning("حد المعدل في %s — نروح للموديل اللي بعده", model)
+                if "429" in message or "RESOURCE_EXHAUSTED" in message or "exceeded your current quota" in message:
+                    _cool_model(model)
+                    LOG.warning("حصة %s خلصت — ننتقل للموديل اللي بعده", model)
                 else:
                     LOG.warning("تعذر الصوت عبر %s: %s", model, message[:200])
     try:

@@ -17,12 +17,14 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import io
 import json
 import logging
 import os
 import random
 import re
 import sqlite3
+import subprocess
 import threading
 import time
 from dataclasses import dataclass
@@ -30,7 +32,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Optional
 
 import requests
-from telegram import ChatMember, InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram import ChatMember, InlineKeyboardButton, InlineKeyboardMarkup, InputFile, Update
 from telegram.constants import ChatAction, ChatType
 from telegram.error import Conflict
 from telegram.ext import (
@@ -101,6 +103,13 @@ class Config:
     github_repo: str
     github_branch: str
     github_state_path: str
+    voice_mode: str
+    tts_provider: str
+    tts_voice: str
+    gemini_tts_voice: str
+    gemini_tts_model: str
+    gemini_tts_style: str
+    tts_max_chars: int
 
     @classmethod
     def load(cls) -> "Config":
@@ -133,6 +142,17 @@ class Config:
             github_repo=_env_str("GITHUB_REPO", "alijabri520/yemeni-bot"),
             github_branch=_env_str("GITHUB_BRANCH", "main"),
             github_state_path=_env_str("GITHUB_STATE_PATH", "state.json"),
+            voice_mode=_env_str("VOICE_MODE", "text_voice").lower(),
+            tts_provider=_env_str("TTS_PROVIDER", "gemini").lower(),
+            tts_voice=_env_str("TTS_VOICE", "ar-YE-MaryamNeural"),
+            gemini_tts_voice=_env_str("GEMINI_TTS_VOICE", "Sulafat"),
+            gemini_tts_model=_env_str("GEMINI_TTS_MODEL", "gemini-3.8-flash-tts"),
+            gemini_tts_style=_env_str(
+                "GEMINI_TTS_STYLE",
+                "warm friendly Sana'ani Yemeni Arabic, casual everyday speech like a close friend, "
+                "soft and natural, not formal and not a news-reader tone",
+            ),
+            tts_max_chars=max(60, _env_int("TTS_MAX_CHARS", 350)),
             enable_health_server=_env_bool("ENABLE_HEALTH_SERVER", True),
             port=_env_int("PORT", 8080),
         )
@@ -1415,9 +1435,26 @@ def owner_command_reply(cfg: Config, store: Store, text: str) -> Optional[str]:
         store.set_away(False)
         LOG.info("وضع الغياب: موقوف")
         return "تم. وقفت الردود ورجعت لك المحادثة."
+    if word == "/voice":
+        parts = (text or "").strip().split(maxsplit=1)
+        arg = parts[1].strip().lower() if len(parts) > 1 else ""
+        if arg in ("off", "ايقاف", "إيقاف"):
+            store.set(VOICE_MODE_KEY, "off")
+            return "تم. أوقفت الصوت — الردود نص بس."
+        if arg in ("voice", "صوت"):
+            store.set(VOICE_MODE_KEY, "voice")
+            return "تم. الردود صوت بس بدون نص."
+        if arg in ("both", "text_voice", "نص وصوت"):
+            store.set(VOICE_MODE_KEY, "text_voice")
+            return "تم. كل رد يوصل نص وصوت مع بعض."
+        current = voice_mode(store, cfg)
+        return (
+            f"وضع الصوت الحالي: {current}.\n"
+            "للتبديل: /voice both (نص وصوت) — /voice voice (صوت بس) — /voice off (بدون صوت)."
+        )
     if word == "/status":
         state = "شغّال وأرد على الناس" if store.is_away() else "موقوف"
-        return f"وضع الغياب: {state}."
+        return f"وضع الغياب: {state}. وضع الصوت: {voice_mode(store, cfg)}."
     return None
 
 
@@ -2840,20 +2877,26 @@ async def maybe_reply(update: Update, context: ContextTypes.DEFAULT_TYPE, messag
         )
 
     if reply_text:
-        # إيموجي بريميوم من الحزمة داخل نص الرد (خاص ومجموعات، بدون Business)
-        custom_emoji = None
-        if (owner or is_group) and not getattr(message, "business_connection_id", None):
-            custom_emoji = pick_custom_emoji(store, message.chat_id, classify_mood(reply_text))
-        try:
-            await send_reply(context, message, reply_text, custom_emoji=custom_emoji)
-        except Exception as exc:  # noqa: BLE001
-            LOG.error("فشل إرسال الرد (%s): %s", message.message_id, exc)
-            return
-        if custom_emoji:
-            LOG.info(
-                "إيموجي بريميوم في الرد: chat=%s id=%s نبرة=%s",
-                message.chat_id, custom_emoji[0], classify_mood(reply_text),
-            )
+        # الصوت: Gemini أولًا وedge-tts احتياطيًا. الافتراضي نص + صوت مع بعض.
+        mode = voice_mode(store, cfg)
+        voice_sent = False
+        if mode != "off" and not is_group and len(reply_text) <= cfg.tts_max_chars:
+            voice_sent = await send_voice_reply(context, message, reply_text, cfg)
+        if not voice_sent or mode == "text_voice":
+            # إيموجي بريميوم من الحزمة داخل نص الرد (خاص ومجموعات، بدون Business)
+            custom_emoji = None
+            if (owner or is_group) and not getattr(message, "business_connection_id", None):
+                custom_emoji = pick_custom_emoji(store, message.chat_id, classify_mood(reply_text))
+            try:
+                await send_reply(context, message, reply_text, custom_emoji=custom_emoji)
+            except Exception as exc:  # noqa: BLE001
+                LOG.error("فشل إرسال الرد (%s): %s", message.message_id, exc)
+                return
+            if custom_emoji:
+                LOG.info(
+                    "إيموجي بريميوم في الرد: chat=%s id=%s نبرة=%s",
+                    message.chat_id, custom_emoji[0], classify_mood(reply_text),
+                )
     elif not sent_sticker:
         LOG.warning("رد فاضي بعد التنظيف للرسالة %s", message.message_id)
         return
@@ -3394,6 +3437,7 @@ async def post_init(application: Application) -> None:
 # ---------------------------------------------------------------------------
 
 TTS_ALLOWED_VOICES = ("ar-YE-SalehNeural", "ar-YE-MaryamNeural")
+TTS_GEMINI_VOICES = ("Sulafat", "Aoede", "Leda", "Kore", "Achernar", "Vindemiatrix", "Callirrhoe")
 TTS_MAX_CHARS = 300
 TTS_KEY = os.environ.get("AGHANI_KEY") or "aghani-fsEYtmklX7FGrQgBjs4f9JI6"
 
@@ -3411,6 +3455,191 @@ def _tts_mp3(text: str, voice: str) -> bytes:
         return bytes(buf)
 
     return asyncio.run(_collect())
+
+
+# ---------------------------------------------------------------------------
+# الرد الصوتي: Gemini TTS (صوت بشري) مع edge-tts كخطة احتياطية → ogg/opus
+# ---------------------------------------------------------------------------
+
+_TTS_URL_RE = re.compile(r"https?://\S+")
+VOICE_MODE_KEY = "voice_mode"
+VOICE_MODES = ("off", "voice", "text_voice")
+_TTS_COOLDOWN_UNTIL = 0.0        # لو ضرب حد المعدل في Gemini، نروح edge-tts مؤقتًا
+_TTS_COOLDOWN_SECONDS = 90.0
+
+
+def voice_mode(store: "Store", cfg: "Config") -> str:
+    """وضع الصوت الفعلي: من /voice لو غيّره صاحب الحساب، وإلا من البيئة."""
+    mode = (store.get(VOICE_MODE_KEY) or cfg.voice_mode or "text_voice").strip().lower()
+    return mode if mode in VOICE_MODES else "text_voice"
+
+
+def _voice_text(text: str) -> str:
+    """ينظّف نص الرد قبل النطق: بلا روابط ولا نجوم ولا مسافات زايدة."""
+    clean = _TTS_URL_RE.sub(" ", text or "")
+    clean = re.sub(r"[*_`#>]+|\[|\]", " ", clean)
+    clean = re.sub(r"\s+", " ", clean).strip()
+    return clean
+
+
+def _gemini_tts_styled(text: str, voice: str, model: str, api_key: str, style: str,
+                       timeout: int = 45) -> bytes:
+    """Gemini TTS عبر Interactions API مع وصف أسلوب الكلام (speech_metadata)."""
+    payload = {
+        "model": model,
+        "input": [{
+            "type": "user_input",
+            "content": [{
+                "type": "text",
+                "text": text,
+                "annotations": [{"type": "speech_metadata", "style": style}],
+            }],
+        }],
+        "response_format": {"type": "audio"},
+        "generation_config": {"speech_config": [{"voice": voice}]},
+    }
+    resp = requests.post(
+        "https://generativelanguage.googleapis.com/v1beta/interactions",
+        json=payload,
+        headers={"x-goog-api-key": api_key, "Content-Type": "application/json"},
+        timeout=timeout,
+    )
+    if resp.status_code != 200:
+        raise RuntimeError(f"gemini interactions http {resp.status_code}: {resp.text[:160]}")
+    for step in resp.json().get("steps") or []:
+        for item in step.get("content") or []:
+            data = item.get("data")
+            if data:
+                return base64.b64decode(data)
+    raise RuntimeError("gemini interactions: no audio in response")
+
+
+def _gemini_tts_plain(text: str, voice: str, model: str, api_key: str, timeout: int = 45) -> bytes:
+    """بديل: generateContent بلا وصف أسلوب — لو Interactions API ما اشتغل."""
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+    payload = {
+        "contents": [{"parts": [{"text": text}]}],
+        "generationConfig": {
+            "responseModalities": ["AUDIO"],
+            "speechConfig": {"voiceConfig": {"prebuiltVoiceConfig": {"voiceName": voice}}},
+        },
+    }
+    resp = requests.post(
+        url,
+        json=payload,
+        headers={"x-goog-api-key": api_key, "Content-Type": "application/json"},
+        timeout=timeout,
+    )
+    if resp.status_code != 200:
+        raise RuntimeError(f"gemini tts http {resp.status_code}: {resp.text[:160]}")
+    part = resp.json()["candidates"][0]["content"]["parts"][0]
+    inline = part.get("inlineData") or part.get("inline_data") or {}
+    data = inline.get("data")
+    if not data:
+        raise RuntimeError("gemini tts: no audio in response")
+    return base64.b64decode(data)
+
+
+def _gemini_tts(text: str, cfg: "Config") -> bytes:
+    """Gemini TTS مع الأسلوب، ولو فشل نجرّب الصيغة البسيطة."""
+    try:
+        return _gemini_tts_styled(
+            text, cfg.gemini_tts_voice, cfg.gemini_tts_model, cfg.gemini_api_key, cfg.gemini_tts_style
+        )
+    except Exception as exc:  # noqa: BLE001
+        message = str(exc)
+        if "429" in message or "RESOURCE_EXHAUSTED" in message:
+            raise
+        LOG.warning("Interactions API ما اشتغل (%s) — نجرّب generateContent", message[:160])
+        return _gemini_tts_plain(text, cfg.gemini_tts_voice, cfg.gemini_tts_model, cfg.gemini_api_key)
+
+
+def _audio_to_ogg_opus(audio: bytes, timeout: int = 25) -> bytes:
+    """يحوّل wav/mp3 إلى ogg/opus عبر ffmpeg — صيغة voice note في تيليجرام."""
+    proc = subprocess.run(
+        [
+            "ffmpeg", "-hide_banner", "-loglevel", "error",
+            "-i", "pipe:0",
+            "-c:a", "libopus", "-b:a", "48k", "-ar", "48000", "-ac", "1",
+            "-f", "ogg", "pipe:1",
+        ],
+        input=audio,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        timeout=timeout,
+    )
+    if proc.returncode != 0 or not proc.stdout:
+        raise RuntimeError((proc.stderr or b"").decode("utf-8", "ignore")[:200])
+    return proc.stdout
+
+
+async def _build_voice_ogg(cfg: "Config", text: str) -> tuple:
+    """يرجع (ogg_bytes, provider). Gemini أولًا، ولو فشل edge-tts."""
+    global _TTS_COOLDOWN_UNTIL
+    providers = []
+    if cfg.gemini_api_key and cfg.tts_provider != "edge" and time.time() >= _TTS_COOLDOWN_UNTIL:
+        providers.append("gemini")
+    providers.append("edge")
+    last_exc: Optional[Exception] = None
+    for provider in providers:
+        try:
+            if provider == "gemini":
+                wav = await asyncio.to_thread(_gemini_tts, text, cfg)
+                return await asyncio.to_thread(_audio_to_ogg_opus, wav), "gemini"
+            mp3 = await asyncio.to_thread(_tts_mp3, text, cfg.tts_voice)
+            if not mp3:
+                raise RuntimeError("edge tts empty")
+            return await asyncio.to_thread(_audio_to_ogg_opus, mp3), "edge"
+        except Exception as exc:  # noqa: BLE001
+            last_exc = exc
+            message = str(exc)
+            if provider == "gemini" and ("429" in message or "RESOURCE_EXHAUSTED" in message):
+                _TTS_COOLDOWN_UNTIL = time.time() + _TTS_COOLDOWN_SECONDS
+                LOG.warning(
+                    "Gemini TTS وصل حد المعدل — نستخدم edge-tts للـ%s ثانية الجاية",
+                    int(_TTS_COOLDOWN_SECONDS),
+                )
+            LOG.warning("تعذر الصوت عبر %s: %s", provider, message[:200])
+    raise RuntimeError(f"كل مزوّدي الصوت فشلوا: {last_exc}")
+
+
+async def send_voice_reply(context: ContextTypes.DEFAULT_TYPE, message, text: str, cfg: "Config") -> bool:
+    """يرسل الرد voice note. يرجع False لو فشل — والمتصل يقرر النص."""
+    spoken = _voice_text(text)
+    if not spoken:
+        return False
+    try:
+        audio, provider = await asyncio.wait_for(_build_voice_ogg(cfg, spoken), timeout=60)
+    except Exception as exc:  # noqa: BLE001
+        LOG.warning("تعذر توليد الصوت: %s", exc)
+        return False
+    kwargs = {
+        "chat_id": message.chat_id,
+        "voice": InputFile(io.BytesIO(audio), filename="reply.ogg"),
+    }
+    connection_id = getattr(message, "business_connection_id", None)
+    if connection_id:
+        kwargs["business_connection_id"] = connection_id
+    chat_type = getattr(getattr(message, "chat", None), "type", None)
+    if chat_type in (ChatType.GROUP, ChatType.SUPERGROUP) and getattr(message, "message_id", None):
+        kwargs["reply_to_message_id"] = message.message_id
+        kwargs["allow_sending_without_reply"] = True
+    try:
+        await context.bot.send_voice(**kwargs)
+        LOG.info("أرسلنا الصوت (%s) في %s", provider, message.chat_id)
+        return True
+    except TypeError:
+        kwargs.pop("business_connection_id", None)
+        try:
+            await context.bot.send_voice(**kwargs)
+            LOG.info("أرسلنا الصوت (%s) في %s بدون business_connection_id", provider, message.chat_id)
+            return True
+        except Exception as exc:  # noqa: BLE001
+            LOG.warning("فشل إرسال الصوت: %s", exc)
+            return False
+    except Exception as exc:  # noqa: BLE001
+        LOG.warning("فشل إرسال الصوت: %s", exc)
+        return False
 
 
 def start_health_server(port: int) -> None:
@@ -3453,14 +3682,37 @@ def start_health_server(port: int) -> None:
             if not isinstance(text, str) or not text.strip():
                 self._send_json(400, {"error": "text required"})
                 return
-            if not isinstance(voice, str) or voice not in TTS_ALLOWED_VOICES:
+            provider = payload.get("provider") or "edge"
+            if provider == "gemini":
+                if not isinstance(voice, str) or voice not in TTS_GEMINI_VOICES:
+                    self._send_json(400, {"error": "voice not allowed"})
+                    return
+            elif not isinstance(voice, str) or voice not in TTS_ALLOWED_VOICES:
                 self._send_json(400, {"error": "voice not allowed"})
                 return
             if len(text) > TTS_MAX_CHARS:
                 self._send_json(400, {"error": "text too long"})
                 return
             try:
-                audio = _tts_mp3(text, voice)
+                if provider == "gemini":
+                    # تشخيص عن بعد: هل مفتاح Gemini في هذي الخدمة يقدر يولّد صوت؟
+                    gemini_key = os.environ.get("GEMINI_API_KEY", "")
+                    if not gemini_key:
+                        self._send_json(503, {"error": "no gemini key"})
+                        return
+                    model = os.environ.get("GEMINI_TTS_MODEL", "gemini-3.8-flash-tts")
+                    style = os.environ.get("GEMINI_TTS_STYLE", "")
+                    try:
+                        wav = _gemini_tts_styled(text, voice, model, gemini_key, style) if style else None
+                    except Exception:  # noqa: BLE001
+                        wav = None
+                    if not wav:
+                        wav = _gemini_tts_plain(text, voice, model, gemini_key)
+                    audio = _audio_to_ogg_opus(wav)
+                    content_type = "audio/ogg"
+                else:
+                    audio = _tts_mp3(text, voice)
+                    content_type = "audio/mpeg"
             except Exception as exc:  # noqa: BLE001
                 LOG.warning("تعذر توليد الصوت: %s", exc)
                 self._send_json(502, {"error": "tts failed"})
@@ -3469,7 +3721,7 @@ def start_health_server(port: int) -> None:
                 self._send_json(502, {"error": "tts empty"})
                 return
             self.send_response(200)
-            self.send_header("Content-Type", "audio/mpeg")
+            self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(audio)))
             self.end_headers()
             self.wfile.write(audio)

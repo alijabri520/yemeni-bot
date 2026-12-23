@@ -1726,6 +1726,7 @@ def voice_panel_text(store: Store, cfg: "Config") -> str:
     echo = "شغّال ✅" if owner_chat_voice_on(store) else "مطفي ⛔"
     return (
         "🔊 إعدادات الصوت\n\n"
+        "الصوت يشتغل في محادثتك أنت بس — أي رد يروح لشخص ثاني يوصل نص بدون صوت.\n\n"
         f"الوضع الحالي: {VOICE_MODE_LABELS.get(mode, mode)}\n"
         f"وضع المحادثة الصوتية: {echo}\n\n"
         "• وضع المحادثة الصوتية: أي رسالة تكتبها أنت، البوت يفهمها ويرد عليها، وردّه يوصلك صوت.\n"
@@ -3032,7 +3033,9 @@ async def maybe_reply(update: Update, context: ContextTypes.DEFAULT_TYPE, messag
         mode = voice_mode(store, cfg)
         chat_voice = bool(owner) and owner_chat_voice_on(store)
         voice_sent = False
-        if (mode != "off" or chat_voice) and not is_group and len(reply_text) <= cfg.tts_max_chars:
+        # الصوت في محادثة المالك فقط. أي رد لشخص ثاني (غياب/Business/مجموعة) = نص،
+        # وبدون أي استدعاء TTS أصلًا عشان ما ناكل من الحصة على الفاضي.
+        if owner and not is_group and (mode != "off" or chat_voice) and len(reply_text) <= cfg.tts_max_chars:
             voice_sent = await send_voice_reply(context, message, reply_text, cfg)
         if not voice_sent or mode == "text_voice":
             # إيموجي بريميوم من الحزمة داخل نص الرد (خاص ومجموعات، بدون Business)

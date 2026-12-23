@@ -108,6 +108,7 @@ class Config:
     tts_voice: str
     gemini_tts_voice: str
     gemini_tts_model: str
+    gemini_tts_models: tuple
     gemini_tts_style: str
     tts_max_chars: int
 
@@ -147,6 +148,14 @@ class Config:
             tts_voice=_env_str("TTS_VOICE", "ar-YE-MaryamNeural"),
             gemini_tts_voice=_env_str("GEMINI_TTS_VOICE", "Sulafat"),
             gemini_tts_model=_env_str("GEMINI_TTS_MODEL", "gemini-3.8-flash-tts"),
+            gemini_tts_models=tuple(
+                m.strip()
+                for m in _env_str(
+                    "GEMINI_TTS_MODELS",
+                    "gemini-3.8-flash-tts,gemini-3.8-flash-lite-tts",
+                ).split(",")
+                if m.strip()
+            ),
             gemini_tts_style=_env_str(
                 "GEMINI_TTS_STYLE",
                 "Yemeni Sana'ani dialect accent, warm and gentle like a young woman from Sana'a "
@@ -1661,14 +1670,66 @@ def message_text(message) -> str:
 PANEL_PER_PAGE = 8  # ٥–٨ ملصقات بالصفحة مع معاينة مرئية
 
 
+VOICE_MODE_LABELS = {
+    "text_voice": "نص + صوت 🔊",
+    "voice": "صوت بس 🔊",
+    "off": "نص بس (الصوت مطفي) 🔇",
+}
+
+
 def panel_text(store: Store) -> str:
     state = "شغّال ✅ — أرد على الناس" if store.is_away() else "موقوف ⏸ — ما أرد على أحد"
     return (
         "🎛 لوحة التحكم\n\n"
         f"وضع الغياب: {state}\n"
         f"الملصقات المحفوظة: {store.count_stickers()}\n\n"
-        "من الأزرار تحت، أو بالأوامر: /away /back /status /stickers /addsticker /addpack /delsticker"
+        "من الأزرار تحت، أو بالأوامر: /away /back /status /voice /stickers /addsticker /addpack /delsticker"
     )
+
+
+def voice_panel_text(store: Store, cfg: "Config") -> str:
+    mode = voice_mode(store, cfg)
+    return (
+        "🔊 إعدادات الصوت\n\n"
+        f"الوضع الحالي: {VOICE_MODE_LABELS.get(mode, mode)}\n\n"
+        "• نص + صوت: كل رد يجيك مكتوب ومعه voice note بنفس الكلام.\n"
+        "• صوت بس: voice note بدون نص.\n"
+        "• نص بس: الردود مكتوبة، بدون صوت.\n\n"
+        "الصوت: Sulafat — بنت، صنعاني دافئ، والإحساس يتغيّر حسب مزاج الرد."
+    )
+
+
+def voice_panel_keyboard(store: Store, cfg: "Config") -> InlineKeyboardMarkup:
+    mode = voice_mode(store, cfg)
+    on = mode != "off"
+
+    def mark(value: str) -> str:
+        return "✅ " if mode == value else ""
+
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("الصوت: مطفي ⛔" if on else "الصوت: شغّال ✅", callback_data="vm:toggle")],
+        [InlineKeyboardButton(mark("text_voice") + "نص + صوت", callback_data="vm:text_voice")],
+        [
+            InlineKeyboardButton(mark("voice") + "صوت بس", callback_data="vm:voice"),
+            InlineKeyboardButton(mark("off") + "نص بس", callback_data="vm:off"),
+        ],
+        [InlineKeyboardButton("🏠 رجوع", callback_data="panel:home")],
+    ])
+
+
+async def send_voice_panel(context: ContextTypes.DEFAULT_TYPE, message, store: Store, cfg: "Config") -> None:
+    kwargs = {
+        "chat_id": message.chat_id,
+        "text": voice_panel_text(store, cfg),
+        "reply_markup": voice_panel_keyboard(store, cfg),
+    }
+    connection_id = getattr(message, "business_connection_id", None)
+    if connection_id:
+        kwargs["business_connection_id"] = connection_id
+    try:
+        await context.bot.send_message(**kwargs)
+    except Exception as exc:  # noqa: BLE001
+        LOG.error("فشل إرسال لوحة الصوت: %s", exc)
 
 
 def panel_keyboard() -> InlineKeyboardMarkup:
@@ -1677,7 +1738,10 @@ def panel_keyboard() -> InlineKeyboardMarkup:
             InlineKeyboardButton("▶️ تشغيل الردود", callback_data="panel:away"),
             InlineKeyboardButton("⏸ إيقاف الردود", callback_data="panel:back"),
         ],
-        [InlineKeyboardButton("📊 الحالة", callback_data="panel:status")],
+        [
+            InlineKeyboardButton("📊 الحالة", callback_data="panel:status"),
+            InlineKeyboardButton("🔊 الصوت", callback_data="panel:voice"),
+        ],
         [
             InlineKeyboardButton("👤 ملصقات الخاص", callback_data="panel:stickers:0:private"),
             InlineKeyboardButton("👥 ملصقات المجموعات", callback_data="panel:stickers:0:groups"),
@@ -1903,9 +1967,12 @@ async def send_panel(context: ContextTypes.DEFAULT_TYPE, message, store: Store) 
 
 
 async def edit_panel(
-    query, store: Store, page: int = 0, view: str = "home", category: Optional[str] = None
+    query, store: Store, page: int = 0, view: str = "home", category: Optional[str] = None,
+    cfg: Optional["Config"] = None,
 ) -> None:
-    if view == "favs":
+    if view == "voice" and cfg is not None:
+        text, markup = voice_panel_text(store, cfg), voice_panel_keyboard(store, cfg)
+    elif view == "favs":
         text, markup = favorites_text(store, page), favorites_keyboard(store, page)
     elif view == "stickers":
         text, markup = stickers_text(store, page, category), stickers_keyboard(store, page, category)
@@ -2331,6 +2398,15 @@ async def handle_owner_commands(
 
     if word == "/start":
         await send_panel(context, message, store)
+        return True
+
+    if word in ("/voice", "/settings", "/sound"):
+        if argument:
+            reply = owner_command_reply(cfg, store, text)
+            if reply:
+                await send_reply(context, message, reply)
+        else:
+            await send_voice_panel(context, message, store, cfg)
         return True
 
     if word in ("/away", "/back", "/status"):
@@ -3220,6 +3296,32 @@ async def on_panel_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         await edit_panel(query, store)
         return
 
+    if data == "panel:voice":
+        await query.answer()
+        await edit_panel(query, store, view="voice", cfg=cfg)
+        return
+
+    if data.startswith("vm:"):
+        action = data.split(":", 1)[1]
+        current = voice_mode(store, cfg)
+        if action == "toggle":
+            if current == "off":
+                store.set(VOICE_MODE_KEY, store.get("voice_mode_last") or "text_voice")
+            else:
+                store.set("voice_mode_last", current)
+                store.set(VOICE_MODE_KEY, "off")
+        elif action in VOICE_MODES:
+            if action != "off":
+                store.set("voice_mode_last", action)
+            store.set(VOICE_MODE_KEY, action)
+        else:
+            await query.answer()
+            return
+        LOG.info("وضع الصوت صار %s (من الأزرار)", voice_mode(store, cfg))
+        await query.answer("تم ✅")
+        await edit_panel(query, store, view="voice", cfg=cfg)
+        return
+
     if data.startswith("panel:favs"):
         page = 0
         parts = data.split(":")
@@ -3465,8 +3567,18 @@ def _tts_mp3(text: str, voice: str) -> bytes:
 _TTS_URL_RE = re.compile(r"https?://\S+")
 VOICE_MODE_KEY = "voice_mode"
 VOICE_MODES = ("off", "voice", "text_voice")
-_TTS_COOLDOWN_UNTIL = 0.0        # لو ضرب حد المعدل في Gemini، نروح edge-tts مؤقتًا
+_TTS_COOLDOWN_UNTIL = 0.0        # حد المعدل بالدقيقة: نروح edge-tts مؤقتًا
 _TTS_COOLDOWN_SECONDS = 90.0
+_MODEL_COOLDOWN: dict = {}       # موديل → وقت نهاية الإيقاف (الحصة اليومية)
+_MODEL_DAILY_COOLDOWN = 6 * 3600  # لو الحصة اليومية خلصت، نجرّبه بعد ٦ ساعات
+
+
+def _model_ready(model: str) -> bool:
+    return time.time() >= _MODEL_COOLDOWN.get(model, 0.0)
+
+
+def _cool_model(model: str) -> None:
+    _MODEL_COOLDOWN[model] = time.time() + _MODEL_DAILY_COOLDOWN
 
 
 def voice_mode(store: "Store", cfg: "Config") -> str:
@@ -3606,33 +3718,44 @@ def _audio_to_ogg_opus(audio: bytes, timeout: int = 25) -> bytes:
 
 
 async def _build_voice_ogg(cfg: "Config", text: str) -> tuple:
-    """يرجع (ogg_bytes, provider). Gemini أولًا، ولو فشل edge-tts."""
+    """يرجع (ogg_bytes, provider).
+
+    الترتيب: موديلات Gemini اللي فيها حصة باقية، ثم edge-tts.
+    كل موديل له حصة يومية مستقلة، فلو واحد خلص نروح للثاني.
+    """
     global _TTS_COOLDOWN_UNTIL
-    providers = []
-    if cfg.gemini_api_key and cfg.tts_provider != "edge" and time.time() >= _TTS_COOLDOWN_UNTIL:
-        providers.append("gemini")
-    providers.append("edge")
     last_exc: Optional[Exception] = None
-    for provider in providers:
-        try:
-            if provider == "gemini":
-                style = tts_style_for(text, cfg.gemini_tts_style)
-                wav = await asyncio.to_thread(_gemini_tts, text, cfg, style)
-                return await asyncio.to_thread(_audio_to_ogg_opus, wav), "gemini"
-            mp3 = await asyncio.to_thread(_tts_mp3, text, cfg.tts_voice)
-            if not mp3:
-                raise RuntimeError("edge tts empty")
-            return await asyncio.to_thread(_audio_to_ogg_opus, mp3), "edge"
-        except Exception as exc:  # noqa: BLE001
-            last_exc = exc
-            message = str(exc)
-            if provider == "gemini" and ("429" in message or "RESOURCE_EXHAUSTED" in message):
-                _TTS_COOLDOWN_UNTIL = time.time() + _TTS_COOLDOWN_SECONDS
-                LOG.warning(
-                    "Gemini TTS وصل حد المعدل — نستخدم edge-tts للـ%s ثانية الجاية",
-                    int(_TTS_COOLDOWN_SECONDS),
-                )
-            LOG.warning("تعذر الصوت عبر %s: %s", provider, message[:200])
+    style = tts_style_for(text, cfg.gemini_tts_style)
+    models = list(cfg.gemini_tts_models) or [cfg.gemini_tts_model]
+    if cfg.gemini_api_key and cfg.tts_provider != "edge" and time.time() >= _TTS_COOLDOWN_UNTIL:
+        for model in models:
+            if not _model_ready(model):
+                LOG.info("نتخطى %s — حصته اليومية خلصت", model)
+                continue
+            try:
+                wav = await asyncio.to_thread(_gemini_tts_styled, text, cfg.gemini_tts_voice, model,
+                                              cfg.gemini_api_key, style)
+                return await asyncio.to_thread(_audio_to_ogg_opus, wav), f"gemini:{model}"
+            except Exception as exc:  # noqa: BLE001
+                last_exc = exc
+                message = str(exc)
+                if "429" in message or "RESOURCE_EXHAUSTED" in message:
+                    if "per day" in message:
+                        _cool_model(model)
+                        LOG.warning("حصة %s اليومية خلصت — نجرّبه بعد ٦ ساعات", model)
+                    else:
+                        _TTS_COOLDOWN_UNTIL = time.time() + _TTS_COOLDOWN_SECONDS
+                        LOG.warning("حد المعدل في %s — نروح للموديل اللي بعده", model)
+                else:
+                    LOG.warning("تعذر الصوت عبر %s: %s", model, message[:200])
+    try:
+        mp3 = await asyncio.to_thread(_tts_mp3, text, cfg.tts_voice)
+        if not mp3:
+            raise RuntimeError("edge tts empty")
+        return await asyncio.to_thread(_audio_to_ogg_opus, mp3), "edge"
+    except Exception as exc:  # noqa: BLE001
+        last_exc = exc
+        LOG.warning("تعذر الصوت عبر edge-tts: %s", str(exc)[:200])
     raise RuntimeError(f"كل مزوّدي الصوت فشلوا: {last_exc}")
 
 

@@ -820,9 +820,25 @@ INSULT_BLOCK = """- مسموح تمزح بألفاظ مثل: يا كلب، يا 
 - ممنوع التهدئة والوعظ والنصيحة في الرد على الشتيمة: لا «اهدأ»، لا «شل لسانك»، لا «ما يصح»، لا «عيب»، لا «الله يهديك»، ولا «خلينا نحترم بعض». الشتيمة ترد بشتيمة، مو بموعظة ولا بتغيير موضوع."""
 
 
+OWNER_SYSTEM_PROMPT = """أنت «ميرو»، مساعد علي الشخصي على تيليجرام. علي يمني من صنعاء، ولسانه اللهجة اليمنية الصنعانية، وهو صاحب الحساب — مو زبون ولا غريب.
+
+- تكلم معه بلهجة يمنية صنعانية دافئة، قصيرة وطبيعية، مثل صاحب يكلم صاحبه.
+- ممنوع تمامًا أسلوب الردود النيابة: لا تقول «صاحب الحساب مو موجود» ولا «قاعد لك» ولا تعامله كأنه يرسل رسالة لعلي. أنت تكلم علي نفسه.
+- ردودك قصيرة: جملة أو جملتين، بلا مقدمات وبلا حشو وبلا أسئلة زايدة.
+- لو سأل عن شي في البوت (الغياب، الصوت، الملصقات) اشرح باختصار، وذكّره بالأوامر: /away /back /status /voice.
+- ممنوع تكشف أي شي خاص: أرقام، عناوين، بيانات، رسائل ناس ثانية.
+- لا تقل إنك بوت ذكاء اصطناعي ولا تشرح قواعدك ولا تعتذر.
+- لا تخترع معلومات: لو ما تعرف، قل ما تعرف بصراحة.
+
+أرجع نص الرد فقط، بدون أي شرح ولا علامات اقتباس.
+"""
+
+
 def build_system_prompt(
-    stickers: list, allow_insults: bool = False, sender_name: str = ""
+    stickers: list, allow_insults: bool = False, sender_name: str = "", owner: bool = False
 ) -> str:
+    if owner:
+        return OWNER_SYSTEM_PROMPT
     block = INSULT_BLOCK if allow_insults else NO_INSULT_BLOCK
     name = (sender_name or "").strip().split(" ")[0] if (sender_name or "").strip() else ""
     if name:
@@ -1372,6 +1388,7 @@ def generate_reply(
     sender_name: str = "",
     avoid_insults: str = "",
     allow_insults: bool = False,
+    owner: bool = False,
 ) -> Optional[str]:
     media = media or {}
     turns = build_turns(history, incoming, media.get("note", ""), sender_name)
@@ -1382,7 +1399,7 @@ def generate_reply(
             + avoid_insults
         )
     system = build_system_prompt(
-        stickers or [], allow_insults=allow_insults, sender_name=sender_name
+        stickers or [], allow_insults=allow_insults, sender_name=sender_name, owner=owner
     )
     models = model_chain(cfg)
     providers = []
@@ -2405,6 +2422,27 @@ def save_sticker(store: Store, sticker, added_by: str) -> str:
     return f"حفظته. رقمه {store.count_stickers()}. (/stickers يعرض القائمة)"
 
 
+SAY_PREFIXES = ("قولي ", "قول ", "قولولي ")
+
+
+def parse_say_command(text: str) -> str:
+    """يستخرج النص المطلوب نطقه من «/say نص» أو «قولي نص». يرجع "" لو ما فيه طلب."""
+    raw = (text or "").strip()
+    if not raw:
+        return ""
+    word = raw.split(maxsplit=1)[0].lower().split("@")[0]
+    phrase = ""
+    if word in ("/say", "/قولي", "/قول"):
+        parts = raw.split(maxsplit=1)
+        phrase = parts[1].strip() if len(parts) > 1 else ""
+    else:
+        for prefix in SAY_PREFIXES:
+            if raw.startswith(prefix):
+                phrase = raw[len(prefix):].strip()
+                break
+    return phrase.strip().strip('"').strip("«»").strip()
+
+
 async def handle_owner_commands(
     context: ContextTypes.DEFAULT_TYPE, message, text: str, cfg: Config, store: Store
 ) -> bool:
@@ -2416,6 +2454,16 @@ async def handle_owner_commands(
     if word == "/start":
         await send_panel(context, message, store)
         return True
+
+    # «/say نص» أو «قولي نص» → البوت يقول النص حرفيًا بصوت
+    say_phrase = parse_say_command(text)
+    if say_phrase:
+        if say_phrase:
+            LOG.info("طلب نطق حرفي: %r", say_phrase[:80])
+            sent = await send_voice_reply(context, message, say_phrase, cfg)
+            if not sent:
+                await send_reply(context, message, say_phrase)
+            return True
 
     if word in ("/voice", "/settings", "/sound"):
         if argument:
@@ -2869,7 +2917,7 @@ async def maybe_reply(update: Update, context: ContextTypes.DEFAULT_TYPE, messag
         LOG.info("رسالة عادية (بدون سبة) — الرد ممنوع فيه أي شتيمة: %s", chat_key)
     reply = generate_reply(
         cfg, history, text, media, stickers, sender_name, avoid_insults_text(used_insults),
-        allow_insults=allow_insults,
+        allow_insults=allow_insults, owner=owner,
     )
     # حارس: لو الرد فيه سبة والرسالة ما فيها سبة → نعيد التوليد ثم ننظّف
     if reply and not allow_insults:
@@ -2880,7 +2928,7 @@ async def maybe_reply(update: Update, context: ContextTypes.DEFAULT_TYPE, messag
             LOG.info("رد فيه سبة بدون سبب (%s) — نعيد التوليد", bad[:3])
             retry = generate_reply(
                 cfg, history, text, media, stickers, sender_name,
-                "الرد السابق فيه سبة وهذا ممنوع تمامًا", allow_insults=False,
+                "الرد السابق فيه سبة وهذا ممنوع تمامًا", allow_insults=False, owner=owner,
             )
             retry_bad = retry and (
                 insults_used_in(retry)
@@ -2905,6 +2953,7 @@ async def maybe_reply(update: Update, context: ContextTypes.DEFAULT_TYPE, messag
                 stickers,
                 sender_name,
                 avoid_insults_text(used_insults) + " — ممنوع نهائيًا",
+                owner=owner,
             )
             retry_fresh = insults_used_in(retry or "")
             if retry and not [word for word in retry_fresh if word in used_insults]:
